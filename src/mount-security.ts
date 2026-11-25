@@ -164,7 +164,7 @@ function getRealPath(p: string): string | null {
 /**
  * Check if a path matches any blocked pattern
  */
-function matchesBlockedPattern(
+export function matchesBlockedPattern(
   realPath: string,
   blockedPatterns: string[],
 ): string | null {

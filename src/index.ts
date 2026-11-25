@@ -90,6 +90,18 @@ import {
 } from './mcp-tools.js';
 import { addMount, formatMounts, removeMount } from './mounts.js';
 import {
+  clearInjectedDocs,
+  findScopedDocs,
+  formatDocsStatus,
+  getInjectedDocs,
+  readScopedDoc,
+  recordInjectedDoc,
+  resolveScopedDoc,
+  withDocSetting,
+  wrapDocOff,
+  wrapDocOn,
+} from './scoped-docs.js';
+import {
   formatSyncOutcomes,
   setHostPrismaNotifier,
   syncHostPrisma,
@@ -1328,6 +1340,115 @@ async function main(): Promise<void> {
     );
   }
 
+  // "/docs" — shared CLAUDE.md files above this chat's mounts (scoped-docs.ts).
+  // "/docs <name> on|off" — opt in or out (owner only). Unlike /mount this
+  // doesn't close the container: a doc switched on is sent into the running
+  // session, one switched off gets a stop note. Either way the next container
+  // starts from the saved set.
+  async function handleDocsCommand(
+    chatJid: string,
+    arg: string,
+    isOwner: boolean,
+  ): Promise<void> {
+    const group = registeredGroups[chatJid];
+    if (!group) return;
+    const channel = findChannel(channels, chatJid);
+    if (!channel) return;
+
+    const docs = findScopedDocs(group);
+    if (!arg) {
+      await channel.sendMessage(chatJid, formatDocsStatus(docs));
+      return;
+    }
+
+    const m = /^(.+?)\s+(on|off)$/i.exec(arg);
+    const doc = m ? resolveScopedDoc(docs, m[1]) : undefined;
+    if (!m || !doc) {
+      await channel.sendMessage(
+        chatJid,
+        formatDocsStatus(
+          docs,
+          m ? `No shared doc matches *${m[1]}*.` : 'Usage: /docs <name> on|off',
+        ),
+      );
+      return;
+    }
+    if (!isOwner) {
+      await channel.sendMessage(chatJid, '⚠️ Only the owner can change docs.');
+      return;
+    }
+
+    const enabled = m[2].toLowerCase() === 'on';
+    if (doc.enabled === enabled) {
+      await channel.sendMessage(
+        chatJid,
+        `*${doc.name}* is already ${enabled ? 'on' : 'off'} for this chat.`,
+      );
+      return;
+    }
+
+    let body = '';
+    if (enabled) {
+      try {
+        body = readScopedDoc(doc);
+      } catch (err) {
+        logger.error({ err, path: doc.filePath }, 'Failed to read shared doc');
+        await channel.sendMessage(
+          chatJid,
+          `⚠️ Could not read ${doc.filePath}.`,
+        );
+        return;
+      }
+    }
+
+    const updated = withDocSetting(group, doc.filePath, enabled);
+    try {
+      setRegisteredGroup(chatJid, updated);
+      registeredGroups[chatJid] = updated;
+    } catch (err) {
+      logger.error({ err, chatJid }, 'Failed to persist docs setting');
+      await channel.sendMessage(chatJid, '⚠️ Failed to save docs setting.');
+      return;
+    }
+
+    const sessionId = sessions[group.folder];
+    if (enabled) {
+      const live = queue.sendMessage(chatJid, wrapDocOn(doc, body));
+      if (live) recordInjectedDoc(group.folder, sessionId, doc.filePath);
+      logger.info(
+        { group: group.name, doc: doc.filePath, bytes: body.length, live },
+        'Shared doc on',
+      );
+      await channel.sendMessage(
+        chatJid,
+        live
+          ? `🟢 *${doc.name}* ON for this chat — sent into the running session.`
+          : `🟢 *${doc.name}* ON for this chat. Loads from your next message.`,
+      );
+      return;
+    }
+
+    // Off: a running agent holds it either from its system prompt or from an
+    // earlier injection, so tell it to stop. Its tokens stay until /new.
+    const live = queue.sendMessage(chatJid, wrapDocOff(doc));
+    const stillInHistory = getInjectedDocs(group.folder, sessionId).includes(
+      doc.filePath,
+    );
+    logger.info(
+      { group: group.name, doc: doc.filePath, live },
+      'Shared doc off',
+    );
+    await channel.sendMessage(
+      chatJid,
+      [
+        `⚪️ *${doc.name}* OFF for this chat.${live ? ' Told the running session to stop following it.' : ''}`,
+        live || stillInHistory
+          ? 'It still takes up context in this session — send /new to drop it fully.'
+          : 'Leaves the prompt from your next message.',
+      ].join('\n'),
+    );
+  }
+
   // "/mounts" — extra host folders this chat's container gets. "/mount <path>"
   // and "/unmount <path|name>" change them (owner only). Mounts are fixed at
   // container start, so a change closes the running container like /tools.
@@ -2054,6 +2175,16 @@ async function main(): Promise<void> {
         return;
       }
 
+      // /docs [<name> on|off] — shared CLAUDE.md files above the mounts.
+      const docsMatch = /^\/docs(?:@\S+)?(?:\s+(.*))?$/i.exec(trimmed);
+      if (docsMatch) {
+        const isOwner = isOwnerSender(msg.sender, msg.is_from_me === true);
+        handleDocsCommand(chatJid, (docsMatch[1] ?? '').trim(), isOwner).catch(
+          (err) => logger.error({ err, chatJid }, 'Docs command error'),
+        );
+        return;
+      }
+
       // /mounts, /mount <path>, /unmount <path|name> — extra host folders.
       const mountMatch =
         /^\/(mounts|mount|unmount)(?:@\S+)?(?:\s+(.*))?$/i.exec(trimmed);
@@ -2196,6 +2327,9 @@ async function main(): Promise<void> {
       sessionResetAt[groupFolder] = Date.now();
       deleteSession(groupFolder);
       delete sessions[groupFolder];
+      // Injected /docs messages died with the session; the next one gets
+      // every enabled doc in its system prompt again.
+      clearInjectedDocs(groupFolder);
 
       // Kill the running container so it doesn't resume the dead session.
       // Find the JID for this group folder and signal the container to stop.

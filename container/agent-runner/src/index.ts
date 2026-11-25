@@ -60,6 +60,8 @@ interface ContainerInput {
   gitSafety?: boolean;
   /** Optional MCP servers switched off for this chat via /tools. */
   disabledMcpServers?: string[];
+  /** Shared CLAUDE.md files above this chat's mounts, enabled via /docs. */
+  scopedDocs?: { source: string; content: string }[];
 }
 
 interface ContainerOutput {
@@ -910,6 +912,16 @@ async function runQuery(
     );
   }
 
+  // Shared CLAUDE.md files the chat opted into with /docs — the ones sitting
+  // above its mounts, which the SDK's additionalDirectories never reaches.
+  const scopedDocsNote =
+    (containerInput.scopedDocs ?? [])
+      .map(
+        (d) =>
+          `## Shared project context: ${d.source}\n\nApplies to every project mounted under that folder.\n\n${d.content}`,
+      )
+      .join('\n\n') || undefined;
+
   // Git safety applies to every group, main included, so its rules ride on
   // the system prompt rather than in global CLAUDE.md (which main skips).
   const gitSafety = containerInput.gitSafety !== false;
@@ -927,6 +939,7 @@ async function runQuery(
   const systemAppend =
     [
       globalClaudeMd,
+      scopedDocsNote,
       BUILD_ARTIFACTS_NOTE,
       gitSafety ? GIT_SAFETY_RULES : undefined,
       toolsOffNote,
@@ -954,7 +967,9 @@ async function runQuery(
   // way they know why and ask instead of retrying.
   const subagents = toSubagentDefinitions(
     readRoleFiles(),
-    gitSafety ? GIT_SAFETY_RULES : undefined,
+    [scopedDocsNote, gitSafety ? GIT_SAFETY_RULES : undefined]
+      .filter(Boolean)
+      .join('\n\n') || undefined,
   );
   if (Object.keys(subagents).length > 0) {
     log(`Subagent types: ${Object.keys(subagents).join(', ')}`);
@@ -1172,7 +1187,9 @@ async function runQuery(
       );
       const lines: string[] = [];
       if (connected.length > 0)
-        lines.push(`🟢 Connected to the running session: ${connected.join(', ')}.`);
+        lines.push(
+          `🟢 Connected to the running session: ${connected.join(', ')}.`,
+        );
       if (turnedOff.length > 0)
         lines.push(`⚪️ Disconnected: ${turnedOff.join(', ')}.`);
       for (const [name, error] of failed)

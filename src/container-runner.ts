@@ -39,6 +39,7 @@ import {
 import { detectAuthMode } from './credential-proxy.js';
 import { isGitSafetyEnabled } from './git-safety.js';
 import { disabledMcpServers, isMcpEnabled } from './mcp-tools.js';
+import { scopedDocsForContainer } from './scoped-docs.js';
 import { HostRepo, scheduleHostPrismaSync } from './host-prisma.js';
 import { prismaOutputDirs } from './prisma-schema.js';
 import { validateAdditionalMounts } from './mount-security.js';
@@ -62,6 +63,8 @@ export interface ContainerInput {
   gitSafety?: boolean;
   /** Optional MCP servers to leave out (see mcp-tools.ts). Set by runContainerAgent. */
   disabledMcpServers?: string[];
+  /** Shared CLAUDE.md files enabled via /docs. Set by runContainerAgent. */
+  scopedDocs?: { source: string; content: string }[];
 }
 
 export interface ContainerOutput {
@@ -763,6 +766,7 @@ export async function runContainerAgent(
         ...input,
         gitSafety: isGitSafetyEnabled(group.folder),
         disabledMcpServers: disabledMcpServers(group),
+        scopedDocs: scopedDocsForContainer(group, input.sessionId),
       }),
     );
     container.stdin.end();

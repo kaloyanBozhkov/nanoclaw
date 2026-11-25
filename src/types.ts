@@ -55,6 +55,9 @@ export interface ContainerConfig {
   // Paths are relative to each mounted project root; `..` and absolute paths
   // are rejected.
   isolatedArtifacts?: string[];
+  // Shared CLAUDE.md files above this chat's mounts that it opted into via
+  // /docs (see scoped-docs.ts). Real absolute file paths.
+  docs?: string[];
 }
 
 export interface RegisteredGroup {

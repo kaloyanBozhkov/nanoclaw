@@ -112,6 +112,16 @@ export const HELP_SECTIONS: HelpSection[] = [
         ownerOnly: true,
       },
       {
+        usage: '/docs',
+        description:
+          'Shared CLAUDE.md files above this chat’s mounts, and which are on',
+      },
+      {
+        usage: '/docs <name> on|off',
+        description: 'Load a shared doc into this chat’s agent, or stop',
+        ownerOnly: true,
+      },
+      {
         usage: '/switch <org>',
         description: 'Switch Anthropic account',
         ownerOnly: true,
