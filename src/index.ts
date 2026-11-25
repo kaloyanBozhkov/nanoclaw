@@ -90,6 +90,14 @@ import {
 } from './mcp-tools.js';
 import { addMount, formatMounts, removeMount } from './mounts.js';
 import {
+  addKeys,
+  formatKeyList,
+  formatSshStatus,
+  isSshEnabled,
+  removeKeys,
+  withSshEnabled,
+} from './ssh-keys.js';
+import {
   clearInjectedDocs,
   findScopedDocs,
   formatDocsStatus,
@@ -1449,6 +1457,85 @@ async function main(): Promise<void> {
     );
   }
 
+  // "/ssh", "/ssh on|off", "/ssh-list", "/ssh-add <key>", "/ssh-remove <key>"
+  // — host ~/.ssh keys for this chat's container (ssh-keys.ts). Changing
+  // them is owner only. Keys are mounted at container start, so a change
+  // closes the running container like /mount.
+  async function handleSshCommand(
+    chatJid: string,
+    command: 'ssh' | 'ssh-list' | 'ssh-add' | 'ssh-remove',
+    arg: string,
+    isOwner: boolean,
+  ): Promise<void> {
+    const group = registeredGroups[chatJid];
+    if (!group) return;
+    const channel = findChannel(channels, chatJid);
+    if (!channel) return;
+
+    if (command === 'ssh-list') {
+      await channel.sendMessage(chatJid, formatKeyList(group));
+      return;
+    }
+    if (command === 'ssh' && !arg) {
+      await channel.sendMessage(chatJid, formatSshStatus(group));
+      return;
+    }
+
+    let updated: RegisteredGroup;
+    let message: string;
+    if (command === 'ssh') {
+      const m = /^(on|off)$/i.exec(arg);
+      if (!m) {
+        await channel.sendMessage(chatJid, 'Usage: /ssh, or /ssh on|off');
+        return;
+      }
+      if (!isOwner) {
+        await channel.sendMessage(chatJid, '⚠️ Only the owner can change SSH.');
+        return;
+      }
+      const enabled = m[1].toLowerCase() === 'on';
+      if (isSshEnabled(group) === enabled) {
+        await channel.sendMessage(
+          chatJid,
+          `SSH is already ${enabled ? 'on' : 'off'} for this chat.`,
+        );
+        return;
+      }
+      updated = withSshEnabled(group, enabled);
+      message = enabled
+        ? `🟢 SSH ON for this chat. Applies from your next message.\n\n${formatSshStatus(updated)}`
+        : '⚪️ SSH OFF for this chat. Keys are removed from the container from your next message.';
+    } else {
+      if (!isOwner) {
+        await channel.sendMessage(chatJid, '⚠️ Only the owner can change SSH.');
+        return;
+      }
+      const change =
+        command === 'ssh-add' ? addKeys(group, arg) : removeKeys(group, arg);
+      if (!change.ok || !change.updated) {
+        await channel.sendMessage(chatJid, change.message);
+        return;
+      }
+      updated = change.updated;
+      message = change.message;
+    }
+
+    try {
+      setRegisteredGroup(chatJid, updated);
+      registeredGroups[chatJid] = updated;
+    } catch (err) {
+      logger.error({ err, chatJid }, 'Failed to persist SSH setting');
+      await channel.sendMessage(chatJid, '⚠️ Failed to save SSH setting.');
+      return;
+    }
+    logger.info(
+      { group: group.name, ssh: updated.containerConfig?.ssh },
+      'SSH setting changed',
+    );
+    queue.closeStdin(chatJid);
+    await channel.sendMessage(chatJid, message);
+  }
+
   // "/mounts" — extra host folders this chat's container gets. "/mount <path>"
   // and "/unmount <path|name>" change them (owner only). Mounts are fixed at
   // container start, so a change closes the running container like /tools.
@@ -2182,6 +2269,27 @@ async function main(): Promise<void> {
         handleDocsCommand(chatJid, (docsMatch[1] ?? '').trim(), isOwner).catch(
           (err) => logger.error({ err, chatJid }, 'Docs command error'),
         );
+        return;
+      }
+
+      // /ssh [on|off], /ssh-list, /ssh-add <key>, /ssh-remove <key>.
+      const sshMatch =
+        /^\/(ssh-list|ssh-add|ssh-remove|ssh)(?:@\S+)?(?:\s+(.*))?$/i.exec(
+          trimmed,
+        );
+      if (sshMatch) {
+        const command = sshMatch[1].toLowerCase() as
+          | 'ssh'
+          | 'ssh-list'
+          | 'ssh-add'
+          | 'ssh-remove';
+        const isOwner = isOwnerSender(msg.sender, msg.is_from_me === true);
+        handleSshCommand(
+          chatJid,
+          command,
+          (sshMatch[2] ?? '').trim(),
+          isOwner,
+        ).catch((err) => logger.error({ err, chatJid }, 'SSH command error'));
         return;
       }
 

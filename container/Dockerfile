@@ -24,6 +24,8 @@ RUN apt-get update && apt-get install -y \
     libxshmfence1 \
     curl \
     git \
+    openssh-client \
+    libnss-wrapper \
     && rm -rf /var/lib/apt/lists/* \
     && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | dd of=/usr/share/keyrings/githubcli-archive-keyring.gpg \
     && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | tee /etc/apt/sources.list.d/github-cli.list > /dev/null \
@@ -75,6 +77,11 @@ RUN mkdir -p /workspace/group /workspace/global /workspace/extra /workspace/ipc/
 # Credentials are injected by the host's credential proxy — never passed here.
 # Follow-up messages arrive via IPC files in /workspace/ipc/input/
 RUN printf '#!/bin/bash\nset -e\n# Inject Vercel CLI auth if token is provided\nif [ -n "$VERCEL_TOKEN" ]; then\n  mkdir -p "$HOME/.local/share/com.vercel.cli"\n  printf '"'"'{"token":"%s"}'"'"' "$VERCEL_TOKEN" > "$HOME/.local/share/com.vercel.cli/auth.json"\nfi\ncd /app && npx tsc --outDir /tmp/dist 2>&1 >&2\nln -s /app/node_modules /tmp/dist/node_modules\nchmod -R a-w /tmp/dist\ncat > /tmp/input.json\nnode /tmp/dist/index.js < /tmp/input.json\n' > /app/entrypoint.sh && chmod +x /app/entrypoint.sh
+
+# ssh tools behind a wrapper that gives the host uid a passwd entry (/ssh).
+COPY ssh-nss-wrapper.sh /usr/local/bin/ssh-nss-wrapper
+RUN chmod 755 /usr/local/bin/ssh-nss-wrapper \
+    && for t in ssh scp sftp ssh-keygen ssh-add; do ln -sf ssh-nss-wrapper /usr/local/bin/$t; done
 
 # Set ownership to node user (non-root) for writable directories
 RUN chown -R node:node /workspace && chmod 777 /home/node

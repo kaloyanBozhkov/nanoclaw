@@ -922,6 +922,18 @@ async function runQuery(
       )
       .join('\n\n') || undefined;
 
+  // SSH keys the chat added with /ssh-add (mounted only while /ssh is on).
+  const sshDir = '/home/node/.ssh';
+  const sshKeys = fs.existsSync(path.join(sshDir, 'config'))
+    ? fs
+        .readdirSync(sshDir)
+        .filter((f) => !/^(config|host_config|known_hosts.*|.*\.pub)$/.test(f))
+    : [];
+  const sshNote =
+    sshKeys.length > 0
+      ? `## SSH\n\nThe operator gave this chat SSH keys in ~/.ssh: ${sshKeys.join(', ')}. ~/.ssh/config already offers them to every host and includes the operator's host aliases, so plain \`ssh\`, \`scp\`, \`ssh -L\` tunnels and git over SSH work. Never print, copy or send the key files anywhere.`
+      : undefined;
+
   // Git safety applies to every group, main included, so its rules ride on
   // the system prompt rather than in global CLAUDE.md (which main skips).
   const gitSafety = containerInput.gitSafety !== false;
@@ -940,6 +952,7 @@ async function runQuery(
     [
       globalClaudeMd,
       scopedDocsNote,
+      sshNote,
       BUILD_ARTIFACTS_NOTE,
       gitSafety ? GIT_SAFETY_RULES : undefined,
       toolsOffNote,

@@ -30,6 +30,13 @@ export interface AllowedRoot {
   description?: string;
 }
 
+/** Per-chat SSH keys set via /ssh (see ssh-keys.ts). */
+export interface SshConfig {
+  enabled?: boolean;
+  /** Filenames of private keys in the host's ~/.ssh. */
+  keys?: string[];
+}
+
 export interface ContainerConfig {
   additionalMounts?: AdditionalMount[];
   timeout?: number; // Hard-cap runtime in ms. Falls back to CONTAINER_TIMEOUT.
@@ -58,6 +65,8 @@ export interface ContainerConfig {
   // Shared CLAUDE.md files above this chat's mounts that it opted into via
   // /docs (see scoped-docs.ts). Real absolute file paths.
   docs?: string[];
+  // SSH keys from the host's ~/.ssh, set via /ssh, /ssh-add, /ssh-remove.
+  ssh?: SshConfig;
 }
 
 export interface RegisteredGroup {

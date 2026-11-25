@@ -122,6 +122,29 @@ export const HELP_SECTIONS: HelpSection[] = [
         ownerOnly: true,
       },
       {
+        usage: '/ssh',
+        description: 'Whether SSH is on, and which keys this chat gets',
+      },
+      {
+        usage: '/ssh on|off',
+        description: 'Give this chat’s agent its added SSH keys, or stop',
+        ownerOnly: true,
+      },
+      {
+        usage: '/ssh-list',
+        description: 'Private keys in ~/.ssh that can be added',
+      },
+      {
+        usage: '/ssh-add <key> [key…]',
+        description: 'Give this chat a key from ~/.ssh',
+        ownerOnly: true,
+      },
+      {
+        usage: '/ssh-remove <key> [key…]',
+        description: 'Take a key away from this chat',
+        ownerOnly: true,
+      },
+      {
         usage: '/switch <org>',
         description: 'Switch Anthropic account',
         ownerOnly: true,

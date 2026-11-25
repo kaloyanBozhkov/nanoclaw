@@ -40,6 +40,7 @@ import { detectAuthMode } from './credential-proxy.js';
 import { isGitSafetyEnabled } from './git-safety.js';
 import { disabledMcpServers, isMcpEnabled } from './mcp-tools.js';
 import { scopedDocsForContainer } from './scoped-docs.js';
+import { prepareSshDir } from './ssh-keys.js';
 import { HostRepo, scheduleHostPrismaSync } from './host-prisma.js';
 import { prismaOutputDirs } from './prisma-schema.js';
 import { validateAdditionalMounts } from './mount-security.js';
@@ -247,6 +248,21 @@ function buildVolumeMounts(
     containerPath: '/app/src',
     readonly: false,
   });
+
+  // SSH keys picked with /ssh-add, only while /ssh is on. Copies, rebuilt at
+  // every start, so a removed key or /ssh off never reaches the container.
+  try {
+    const ssh = prepareSshDir(group);
+    if (ssh) {
+      mounts.push({
+        hostPath: ssh.dir,
+        containerPath: '/home/node/.ssh',
+        readonly: false,
+      });
+    }
+  } catch (err) {
+    logger.warn({ err, group: group.name }, 'Failed to prepare SSH keys');
+  }
 
   // Additional mounts validated against external allowlist (tamper-proof from containers)
   if (group.containerConfig?.additionalMounts) {
