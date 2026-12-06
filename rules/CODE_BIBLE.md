@@ -237,3 +237,30 @@ Atoms → Molecules → Organisms → Templates → Pages
 
 !!IMPORTANT!!
 Github: Always commit from kaloyan@bozhkov.com email when project is part of kaloyanBozhkov github acc. Never let bots commit using their own emails or aliases. Thanks.
+
+### 23. Testing
+
+- **E2E tests:** when considering E2Es, confirm with the user which new tests should be written before writing them.
+- **Other tests:** only write tests that are meaningful, never just for the sake of having a test. The meaningfulness metric is how likely it is that the bit under test could break or stop working tomorrow.
+- **!!IMPORTANT!! Running tests (E2E or any other):** do not consume the run logs — that burns too many tokens. Focus on the result only, specifically which test(s) didn't pass. Any agent running tests should periodically check whether the process is done and read the final result, instead of reading every line of output.
+
+### 24. Deployment (Vercel)
+
+- If the project is live on Vercel, ask the user whether it should deploy on every commit. Manual releases are the default, because Vercel's CPU billing is expensive.
+- **!!IMPORTANT!!** Make sure `vercel.json` in the project's root directory contains:
+
+```json
+{
+  "git": {
+    "deploymentEnabled": { "**": false, "release": true }
+  }
+}
+```
+
+- Make sure `package.json` has this script for releasing:
+
+```json
+"scripts": {
+  "release:vercel": "git push origin main:release"
+}
+```
