@@ -174,6 +174,11 @@ export const HELP_SECTIONS: HelpSection[] = [
         description: 'Disconnect the bot',
         ownerOnly: true,
       },
+      {
+        usage: 'On the bot: /new /stop /help /cmds',
+        description:
+          'Approved Telegram users can reset (with buttons), stop, and see commands',
+      },
     ],
   },
   {
@@ -247,7 +252,7 @@ export const HELP_SECTIONS: HelpSection[] = [
   },
   {
     title: 'ℹ️ Help',
-    entries: [{ usage: '/help', description: 'This list' }],
+    entries: [{ usage: '/help  ·  /cmds', description: 'This list' }],
   },
 ];
 

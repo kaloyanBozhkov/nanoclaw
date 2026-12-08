@@ -965,16 +965,17 @@ async function main(): Promise<void> {
 
   // Handle /stop command — hard-kill the running container and tell the user
   // where the agent was, so they can resume by sending the next message.
-  async function handleStop(chatJid: string): Promise<void> {
+  /** Resolves true when there was a running agent to stop. */
+  async function handleStop(chatJid: string): Promise<boolean> {
     const group = registeredGroups[chatJid];
-    if (!group) return;
+    if (!group) return false;
     const channel = findChannel(channels, chatJid);
-    if (!channel) return;
+    if (!channel) return false;
 
     const info = queue.getActiveContainer(chatJid);
     if (!info) {
       await channel.sendMessage(chatJid, '⚠️ Nothing running to stop.');
-      return;
+      return false;
     }
 
     // Read transcript BEFORE killing so we have the agent's most recent state.
@@ -1000,6 +1001,7 @@ async function main(): Promise<void> {
     });
 
     await channel.sendMessage(chatJid, formatStopSummary(activity));
+    return true;
   }
 
   // /info — non-destructive status report. Shows what the main agent and any
@@ -2330,8 +2332,9 @@ async function main(): Promise<void> {
         return;
       }
 
-      // /help — list every intercepted command.
-      if (/^\/help(?:@\S+)?$/i.test(trimmed)) {
+      // /help — list every intercepted command. /cmds too: some Matrix
+      // clients (Element Desktop) swallow /help as their own command.
+      if (/^\/(?:help|cmds)(?:@\S+)?$/i.test(trimmed)) {
         const channel = findChannel(channels, chatJid);
         channel
           ?.sendMessage(chatJid, formatHelp())
@@ -2546,6 +2549,10 @@ async function main(): Promise<void> {
     postMedia: async (jid, filePath, caption) => {
       await findChannel(channels, jid)?.sendMedia?.(jid, filePath, { caption });
     },
+    // /new and /stop sent to the bot act on the room, exactly as in Element.
+    previewReset: channelOpts.onPreviewReset,
+    resetSession: channelOpts.onResetSession,
+    stopAgent: handleStop,
   });
   telegramRelay.start();
 

@@ -14,9 +14,16 @@ vi.mock('../src/config.js', () => ({
 vi.mock('../src/image-prep.js', () => ({ prepareForVision: (p: string) => p }));
 vi.mock('../src/transcribe.js', () => ({ transcribeVoice: () => 'hello' }));
 
-const { TelegramRelay, TelegramBotApi, chunkText, OWNER_LABEL } =
-  await import('../src/telegram-relay.js');
-import type { TgMessage } from '../src/telegram-relay.js';
+const {
+  TelegramRelay,
+  TelegramBotApi,
+  chunkText,
+  OWNER_LABEL,
+  TELEGRAM_HELP,
+  parseCommand,
+} = await import('../src/telegram-relay.js');
+import type { TgCallbackQuery, TgMessage } from '../src/telegram-relay.js';
+import type { ResetPreview, ResetScope } from '../src/session-reset.js';
 import type { NewMessage, RegisteredGroup } from '../src/types.js';
 
 const ROOM = 'mx:!room:koko.internal';
@@ -295,6 +302,253 @@ describe('TelegramRelay owner messages', () => {
   it('does nothing in rooms without a bot', async () => {
     await relay.forwardOwnerMessage('mx:!other:koko', ownerMessage('x'));
     expect(sent()).toHaveLength(0);
+  });
+});
+
+describe('parseCommand', () => {
+  it('reads plain and addressed commands, ignoring other bots', () => {
+    expect(parseCommand('/new', 'project_bot')).toBe('new');
+    expect(parseCommand('/NEW@Project_Bot', 'project_bot')).toBe('new');
+    expect(parseCommand('/help please', 'project_bot')).toBe('help');
+    expect(parseCommand('/new@other_bot', 'project_bot')).toBeNull();
+    expect(parseCommand('hello /new', 'project_bot')).toBeNull();
+    expect(parseCommand(undefined, 'project_bot')).toBeNull();
+  });
+});
+
+describe('TelegramRelay bot commands', () => {
+  const target = (label: string, kind: 'session' | 'cache') => ({
+    label,
+    kind,
+    paths: ['/x'],
+    entries: [{ path: '/x/a.jsonl', display: 'data/a.jsonl', bytes: 10 }],
+    files: 1,
+    bytes: 10,
+  });
+  const preview = (hasCache: boolean): ResetPreview => {
+    const targets = [target('conversation history', 'session')];
+    if (hasCache) targets.push(target('design-briefs', 'cache'));
+    const files = targets.length;
+    return { targets, files, bytes: files * 10, empty: false };
+  };
+
+  let resets: (ResetScope | undefined)[];
+  let stops: string[];
+  let running: boolean;
+  let hasCache: boolean;
+  let empty: boolean;
+
+  beforeEach(async () => {
+    resets = [];
+    stops = [];
+    running = true;
+    hasCache = true;
+    empty = false;
+    relay.stop();
+    relay = new TelegramRelay({
+      registeredGroups: () => ({ [ROOM]: group }),
+      deliver: (m) => delivered.push(m),
+      post: async (_jid, text) => {
+        posts.push(text);
+        return `$post${posts.length}`;
+      },
+      previewReset: () =>
+        empty
+          ? { targets: [], files: 0, bytes: 0, empty: true }
+          : preview(hasCache),
+      resetSession: (_folder, scope) => {
+        resets.push(scope);
+        return '🧰 Tools reset.';
+      },
+      stopAgent: async (jid) => {
+        stops.push(jid);
+        return running;
+      },
+      fetchImpl: fakeFetch(calls),
+      statePath: path.join(fs.mkdtempSync(path.join(tmpRoot, 's-')), 'l.json'),
+    });
+    relay.start();
+    await link();
+    await relay.handleCommand(ROOM, 'allow all', true, 'o');
+    calls.length = 0;
+    posts.length = 0;
+  });
+
+  const sent = () => calls.filter((c) => c.method === 'sendMessage');
+  const edits = () => calls.filter((c) => c.method === 'editMessageText');
+  const toasts = () => calls.filter((c) => c.method === 'answerCallbackQuery');
+
+  /** callback_data of every button on the last /new prompt. */
+  function buttons(): string[] {
+    const prompt = sent().at(-1)!;
+    const kb = (
+      prompt.body.reply_markup as {
+        inline_keyboard: { callback_data: string }[][];
+      }
+    ).inline_keyboard;
+    return kb.flat().map((b) => b.callback_data);
+  }
+
+  function tap(data: string, userId = 42): Promise<void> {
+    const query: TgCallbackQuery = {
+      id: 'q1',
+      from: { id: userId, first_name: 'Alice' },
+      message: { message_id: 99, chat: { id: 42, type: 'private' } },
+      data,
+    };
+    return relay.handleCallback(
+      ROOM,
+      relay.getLink(ROOM)!,
+      new TelegramBotApi(TOKEN, fakeFetch(calls)),
+      query,
+    );
+  }
+
+  it('publishes the command menu when linking', async () => {
+    calls.length = 0;
+    await link();
+    await new Promise((r) => setTimeout(r, 0));
+    const menu = calls.find((c) => c.method === 'setMyCommands');
+    expect(
+      (menu?.body.commands as { command: string }[]).map((c) => c.command),
+    ).toEqual(['new', 'stop', 'help', 'cmds']);
+  });
+
+  it.each(['/help', '/cmds', '/start', '/help@project_bot'])(
+    'answers %s itself',
+    async (text) => {
+      await incoming(textMessage(text));
+      expect(sent().map((c) => c.body.text)).toEqual([TELEGRAM_HELP]);
+      expect(delivered).toHaveLength(0);
+    },
+  );
+
+  it('hands unknown commands and other bots’ commands to the agent', async () => {
+    await incoming(textMessage('/deploy now'));
+    await incoming(textMessage('/new@other_bot'));
+    expect(delivered.map((m) => m.content)).toEqual([
+      '/deploy now',
+      '/new@other_bot',
+    ]);
+  });
+
+  it('keeps commands from unapproved senders away from the bot', async () => {
+    await relay.handleCommand(ROOM, 'deny all', true, 'o');
+    await incoming(textMessage('/new'));
+    expect(sent()).toHaveLength(0);
+    expect(posts[0]).toContain('not approved');
+  });
+
+  it('/new asks with buttons, then clears on ✅', async () => {
+    await incoming(textMessage('/new'));
+    expect(delivered).toHaveLength(0);
+    expect(sent()[0].body.text).toContain('This will permanently delete');
+    const data = buttons();
+    expect(data.map((d) => d.split(':')[2])).toEqual([
+      'all',
+      'session',
+      'no',
+      'list',
+    ]);
+
+    await tap(data[0]);
+    expect(resets).toEqual(['all']);
+    expect(edits()[0].body.text).toContain('Cleared 2 files');
+    expect(edits()[0].body.reply_markup).toEqual({ inline_keyboard: [] });
+    expect(toasts()).toHaveLength(1);
+    expect(posts.at(-1)).toContain('Alice** · Telegram ran /new');
+    expect(posts.at(-1)).toContain('🧰 Tools reset.');
+
+    // The same buttons don't work twice.
+    await tap(data[0]);
+    expect(resets).toHaveLength(1);
+  });
+
+  it('♻️ keeps caches', async () => {
+    await incoming(textMessage('/new'));
+    await tap(buttons()[1]);
+    expect(resets).toEqual(['session']);
+    expect(edits()[0].body.text).toContain('Caches kept');
+  });
+
+  it('offers no ♻️ without caches', async () => {
+    hasCache = false;
+    await incoming(textMessage('/new'));
+    expect(buttons().map((d) => d.split(':')[2])).toEqual([
+      'all',
+      'no',
+      'list',
+    ]);
+  });
+
+  it('❌ cancels without deleting', async () => {
+    await incoming(textMessage('/new'));
+    await tap(buttons()[2]);
+    expect(resets).toHaveLength(0);
+    expect(edits()[0].body.text).toContain('Cancelled');
+  });
+
+  it('📄 lists files and drops the list button', async () => {
+    await incoming(textMessage('/new'));
+    const data = buttons();
+    await tap(data[3]);
+    expect(resets).toHaveLength(0);
+    const kb = (
+      edits()[0].body.reply_markup as {
+        inline_keyboard: { callback_data: string }[][];
+      }
+    ).inline_keyboard
+      .flat()
+      .map((b) => b.callback_data.split(':')[2]);
+    expect(kb).toEqual(['all', 'session', 'no']);
+    expect(edits()[0].body.text).toContain('a.jsonl');
+  });
+
+  it('only the asker can answer', async () => {
+    await incoming(textMessage('/new', 42));
+    await tap(buttons()[0], 77);
+    expect(resets).toHaveLength(0);
+    expect(toasts()[0].body.text).toContain('Only the person');
+  });
+
+  it('a newer /new makes older buttons stale', async () => {
+    await incoming(textMessage('/new'));
+    const old = buttons();
+    await incoming(textMessage('/new'));
+    await tap(old[0]);
+    expect(resets).toHaveLength(0);
+    expect(edits()[0].body.text).toContain('no longer active');
+  });
+
+  it('expires after two minutes', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      await incoming(textMessage('/new'));
+      vi.setSystemTime(Date.now() + 3 * 60 * 1000);
+      await tap(buttons()[0]);
+      expect(resets).toHaveLength(0);
+      expect(edits()[0].body.text).toContain('expired');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('says so when there is nothing to clear', async () => {
+    empty = true;
+    await incoming(textMessage('/new'));
+    expect(sent()[0].body.text).toContain('already fresh');
+    expect(sent()[0].body.reply_markup).toBeUndefined();
+  });
+
+  it('/stop stops the room’s agent', async () => {
+    await incoming(textMessage('/stop'));
+    expect(stops).toEqual([ROOM]);
+    expect(sent()[0].body.text).toBe('⏹ Stopped.');
+    expect(posts[0]).toContain('Telegram: /stop');
+    running = false;
+    await incoming(textMessage('/stop'));
+    expect(sent()[1].body.text).toBe('Nothing is running right now.');
+    expect(delivered).toHaveLength(0);
   });
 });
 

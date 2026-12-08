@@ -16,6 +16,7 @@
  * container mount: a bot token is a credential, and the approved-sender list
  * is a permission an agent must not be able to grant itself.
  */
+import { randomBytes } from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -23,6 +24,13 @@ import path from 'path';
 import { ASSISTANT_NAME, GROUPS_DIR, TELEGRAM_LINKS_PATH } from './config.js';
 import { prepareForVision } from './image-prep.js';
 import { logger } from './logger.js';
+import {
+  formatBytes,
+  formatResetFileList,
+  formatResetPreview,
+  ResetPreview,
+  ResetScope,
+} from './session-reset.js';
 import { transcribeVoice } from './transcribe.js';
 import { NewMessage, RegisteredGroup } from './types.js';
 
@@ -45,6 +53,46 @@ export const OWNER_LABEL = 'koko-human';
 const MAX_REMEMBERED_POSTS = 1000;
 /** Attachment placeholders the channels write — not worth relaying as text. */
 const ATTACHMENT_TEXT = /^\[(Photo|Document|Video|Audio|Voice|Location)\b/;
+/** How long a `/new` prompt's buttons stay answerable — same as the room's. */
+const RESET_CONFIRM_TTL_MS = 2 * 60 * 1000;
+
+/**
+ * Commands an approved Telegram user can run. They never reach the agent.
+ * Telegram command names are `[a-z0-9_]` only, so no dashes here.
+ */
+const BOT_COMMANDS: { command: string; description: string }[] = [
+  { command: 'new', description: 'Start a fresh conversation (asks first)' },
+  { command: 'stop', description: 'Stop the answer in progress' },
+  { command: 'help', description: 'What the bot can do' },
+  { command: 'cmds', description: 'Same as /help' },
+];
+
+export const TELEGRAM_HELP = [
+  '🤖 Commands',
+  '',
+  '/new — start a fresh conversation (asks to confirm first)',
+  '/stop — stop the answer in progress',
+  '/help or /cmds — this list',
+  '',
+  'Anything else you send — text, photos, voice notes, files — goes to the assistant.',
+].join('\n');
+
+type ResetAnswer = 'all' | 'session' | 'no' | 'list';
+const RESET_ANSWERS = new Set<string>(['all', 'session', 'no', 'list']);
+
+/** A `/new` waiting on a button tap. */
+interface PendingReset {
+  /** Ties the buttons to this prompt — older prompts' buttons go stale. */
+  nonce: string;
+  groupFolder: string;
+  userId: string;
+  name: string;
+  chatId: number;
+  /** The prompt message, edited in place as it is answered. */
+  promptId?: number;
+  hasCache: boolean;
+  expiresAt: number;
+}
 
 export class TelegramApiError extends Error {
   constructor(
@@ -148,10 +196,23 @@ export interface TgMessage {
   location?: { latitude: number; longitude: number };
 }
 
+export interface TgCallbackQuery {
+  id: string;
+  from: TgUser;
+  message?: { message_id: number; chat: TgChat };
+  data?: string;
+}
+
 interface TgUpdate {
   update_id: number;
   message?: TgMessage;
   channel_post?: TgMessage;
+  callback_query?: TgCallbackQuery;
+}
+
+interface InlineButton {
+  text: string;
+  callback_data: string;
 }
 
 // --- Persisted links ---
@@ -189,6 +250,15 @@ export interface TelegramRelayDeps {
     filePath: string,
     caption?: string,
   ) => Promise<void>;
+  /** `/new` from Telegram — the same preview and reset the room's `/new` uses. */
+  previewReset?: (groupFolder: string, scope?: ResetScope) => ResetPreview;
+  /** Returns an extra note for the room (e.g. tools switched off). */
+  resetSession?: (
+    groupFolder: string,
+    scope?: ResetScope,
+  ) => string | undefined | void;
+  /** `/stop` from Telegram. Resolves true when something was running. */
+  stopAgent?: (roomJid: string) => Promise<boolean>;
   fetchImpl?: typeof fetch;
   statePath?: string;
 }
@@ -257,6 +327,8 @@ export class TelegramRelay {
   >();
   /** Rooms already told that the owner's message had nowhere to go. */
   private warnedNoTarget = new Set<string>();
+  /** Per room, the Telegram `/new` waiting on a button tap. */
+  private pendingResets = new Map<string, PendingReset>();
   private readonly statePath: string;
   private readonly fetchImpl: typeof fetch;
 
@@ -267,8 +339,22 @@ export class TelegramRelay {
 
   start(): void {
     this.state = this.load();
-    for (const roomJid of Object.keys(this.state.links))
+    for (const [roomJid, link] of Object.entries(this.state.links)) {
       this.startPoll(roomJid);
+      void this.publishCommands(link);
+    }
+  }
+
+  /** Fill the bot's `/` menu in Telegram. Best effort — commands work anyway. */
+  private async publishCommands(link: TelegramLink): Promise<void> {
+    await new TelegramBotApi(link.token, this.fetchImpl)
+      .call('setMyCommands', { commands: BOT_COMMANDS })
+      .catch((err) =>
+        logger.warn(
+          { bot: link.botUsername, err: describeError(err) },
+          'Telegram relay: setMyCommands failed',
+        ),
+      );
   }
 
   stop(): void {
@@ -359,6 +445,7 @@ export class TelegramRelay {
     };
     this.save();
     this.startPoll(roomJid);
+    void this.publishCommands(this.state.links[roomJid]);
 
     const username = me.username ?? String(me.id);
     return [
@@ -379,6 +466,7 @@ export class TelegramRelay {
     this.stopPoll(roomJid);
     delete this.state.links[roomJid];
     this.replyTargets.delete(roomJid);
+    this.pendingResets.delete(roomJid);
     this.save();
     return `Unlinked @${link.botUsername}. Its token is forgotten — revoke it in @BotFather too if it’s no longer needed.`;
   }
@@ -624,7 +712,7 @@ export class TelegramRelay {
           {
             offset: link.lastUpdateId + 1,
             timeout: POLL_TIMEOUT_S,
-            allowed_updates: ['message', 'channel_post'],
+            allowed_updates: ['message', 'channel_post', 'callback_query'],
           },
           signal,
         );
@@ -633,9 +721,11 @@ export class TelegramRelay {
           if (signal.aborted) return;
           link.lastUpdateId = update.update_id;
           const msg = update.message ?? update.channel_post;
-          if (!msg) continue;
+          const query = update.callback_query;
+          if (!msg && !query) continue;
           try {
-            await this.handleIncoming(roomJid, link, api, msg);
+            if (query) await this.handleCallback(roomJid, link, api, query);
+            else await this.handleIncoming(roomJid, link, api, msg!);
           } catch (err) {
             logger.error(
               { roomJid, err: describeError(err) },
@@ -685,7 +775,7 @@ export class TelegramRelay {
     const id = senderId(msg);
     const name = displayName(msg);
     const approved = link.allowAll || id in link.allowed;
-    const isStart = /^\/start(@\S+)?(\s|$)/.test(msg.text ?? '');
+    const isStart = parseCommand(msg.text, link.botUsername) === 'start';
 
     if (!approved) {
       const isNew = !(id in link.pending);
@@ -703,8 +793,14 @@ export class TelegramRelay {
       return;
     }
 
-    // Approved senders opening the chat don't need an answer from the agent.
-    if (isStart) return;
+    // Bot commands are answered here and never reach the agent. A command
+    // addressed to some other bot in a group chat is left alone.
+    const command = parseCommand(msg.text, link.botUsername);
+    if (
+      command &&
+      (await this.handleBotCommand(roomJid, link, api, msg, command))
+    )
+      return;
 
     link.lastChat = { id: msg.chat.id, name };
     this.save();
@@ -746,6 +842,192 @@ export class TelegramRelay {
       { roomJid, sender: name, bot: link.botUsername },
       'Telegram relay: message delivered',
     );
+  }
+
+  // --- Bot commands ---
+
+  /** Returns true when the command was handled and must not reach the agent. */
+  private async handleBotCommand(
+    roomJid: string,
+    link: TelegramLink,
+    api: TelegramBotApi,
+    msg: TgMessage,
+    command: string,
+  ): Promise<boolean> {
+    const chatId = msg.chat.id;
+    const name = displayName(msg);
+    const reply = (text: string, extra: Record<string, unknown> = {}) =>
+      api.call<TgMessage>('sendMessage', { chat_id: chatId, text, ...extra });
+
+    switch (command) {
+      // Approved senders opening the chat get the command list, not the agent.
+      case 'start':
+      case 'help':
+      case 'cmds':
+        await reply(TELEGRAM_HELP);
+        return true;
+
+      case 'new':
+        await this.startReset(roomJid, msg, reply);
+        return true;
+
+      case 'stop': {
+        if (!this.deps.stopAgent) {
+          await reply('⚠️ /stop isn’t available here.');
+          return true;
+        }
+        await this.deps
+          .post(roomJid, `📨 **${name}** · Telegram: /stop`)
+          .catch(() => {});
+        const stopped = await this.deps.stopAgent(roomJid);
+        await reply(stopped ? '⏹ Stopped.' : 'Nothing is running right now.');
+        return true;
+      }
+
+      default:
+        return false;
+    }
+  }
+
+  private async startReset(
+    roomJid: string,
+    msg: TgMessage,
+    reply: (
+      text: string,
+      extra?: Record<string, unknown>,
+    ) => Promise<TgMessage>,
+  ): Promise<void> {
+    const group = this.deps.registeredGroups()[roomJid];
+    if (!group || !this.deps.previewReset || !this.deps.resetSession) {
+      await reply('⚠️ /new isn’t available here.');
+      return;
+    }
+    const preview = this.deps.previewReset(group.folder);
+    if (preview.empty) {
+      await reply(formatResetPreview(preview));
+      return;
+    }
+    const pending: PendingReset = {
+      nonce: randomBytes(4).toString('hex'),
+      groupFolder: group.folder,
+      userId: senderId(msg),
+      name: displayName(msg),
+      chatId: msg.chat.id,
+      hasCache: preview.targets.some((t) => t.kind === 'cache'),
+      expiresAt: Date.now() + RESET_CONFIRM_TTL_MS,
+    };
+    // One prompt per room: a newer /new makes the older buttons stale.
+    this.pendingResets.set(roomJid, pending);
+    const sent = await reply(formatResetPreview(preview), {
+      reply_markup: { inline_keyboard: resetKeyboard(pending, true) },
+    });
+    pending.promptId = sent?.message_id;
+  }
+
+  /** A tap on one of the `/new` prompt's buttons. */
+  async handleCallback(
+    roomJid: string,
+    link: TelegramLink,
+    api: TelegramBotApi,
+    query: TgCallbackQuery,
+  ): Promise<void> {
+    const toast = (text?: string) =>
+      api
+        .call('answerCallbackQuery', { callback_query_id: query.id, text })
+        .catch(() => {});
+    const match = /^new:([0-9a-f]+):(\w+)$/.exec(query.data ?? '');
+    const answer = match?.[2];
+    if (!match || !answer || !RESET_ANSWERS.has(answer)) {
+      await toast();
+      return;
+    }
+
+    const userId = String(query.from.id);
+    const pending = this.pendingResets.get(roomJid);
+    const chatId = query.message?.chat.id;
+    const messageId = query.message?.message_id;
+    const edit = (text: string, keyboard?: InlineButton[][]) =>
+      chatId === undefined || messageId === undefined
+        ? Promise.resolve()
+        : api
+            .call('editMessageText', {
+              chat_id: chatId,
+              message_id: messageId,
+              text,
+              reply_markup: { inline_keyboard: keyboard ?? [] },
+            })
+            .catch((err) =>
+              logger.warn(
+                { roomJid, err: describeError(err) },
+                'Telegram relay: could not update /new prompt',
+              ),
+            );
+
+    if (!pending || pending.nonce !== match[1]) {
+      await toast('That prompt is no longer active.');
+      await edit('That /new prompt is no longer active — nothing was deleted.');
+      return;
+    }
+    // Approval could have been withdrawn since the prompt went out.
+    const approved = link.allowAll || userId in link.allowed;
+    if (pending.userId !== userId || !approved) {
+      await toast('Only the person who sent /new can answer this.');
+      return;
+    }
+    if (Date.now() > pending.expiresAt) {
+      this.pendingResets.delete(roomJid);
+      await toast('Expired');
+      await edit(
+        'That /new prompt expired — nothing was deleted. Send /new again.',
+      );
+      return;
+    }
+
+    const resetAnswer = answer as ResetAnswer;
+    if (resetAnswer === 'list') {
+      await toast();
+      const listed = this.deps.previewReset!(pending.groupFolder);
+      await edit(formatResetFileList(listed), resetKeyboard(pending, false));
+      return;
+    }
+
+    this.pendingResets.delete(roomJid);
+    if (resetAnswer === 'no') {
+      await toast('Cancelled');
+      await edit('Cancelled — nothing was deleted.');
+      return;
+    }
+
+    // "keep" only means something when there is a cache to keep.
+    const scope: ResetScope =
+      resetAnswer === 'session' && pending.hasCache ? 'session' : 'all';
+    // Re-read now: the container may have written more since the prompt.
+    const preview = this.deps.previewReset!(pending.groupFolder, scope);
+    const note = this.deps.resetSession!(pending.groupFolder, scope);
+    this.replyTargets.delete(roomJid);
+    logger.info(
+      {
+        roomJid,
+        group: pending.groupFolder,
+        scope,
+        files: preview.files,
+        telegramUser: userId,
+      },
+      'Session reset via Telegram /new (confirmed)',
+    );
+    const cleared =
+      `Cleared ${preview.files} file${preview.files === 1 ? '' : 's'} ` +
+      `(${formatBytes(preview.bytes)}).` +
+      (scope === 'session' ? ' Caches kept.' : '');
+    await toast('Cleared');
+    await edit(`✅ ${cleared} Your next message starts a fresh conversation.`);
+    await this.deps
+      .post(
+        roomJid,
+        `📨 **${pending.name}** · Telegram ran /new — ${cleared} Next message starts a fresh conversation.` +
+          (note ? `\n${note}` : ''),
+      )
+      .catch(() => {});
   }
 
   private async readMessage(
@@ -863,6 +1145,45 @@ export class TelegramRelay {
     fs.writeFileSync(tmp, JSON.stringify(this.state, null, 2), { mode: 0o600 });
     fs.renameSync(tmp, this.statePath);
   }
+}
+
+/**
+ * The command in a message (`/new`, `/new@this_bot`), lowercased, or null.
+ * A command addressed to a different bot isn't ours.
+ */
+export function parseCommand(
+  text: string | undefined,
+  botUsername: string,
+): string | null {
+  const match = /^\/([A-Za-z0-9_]+)(?:@(\S+))?(?:\s|$)/.exec(
+    text?.trim() ?? '',
+  );
+  if (!match) return null;
+  if (match[2] && match[2].toLowerCase() !== botUsername.toLowerCase())
+    return null;
+  return match[1].toLowerCase();
+}
+
+function resetKeyboard(
+  pending: PendingReset,
+  withList: boolean,
+): InlineButton[][] {
+  const button = (text: string, answer: ResetAnswer): InlineButton => ({
+    text,
+    callback_data: `new:${pending.nonce}:${answer}`,
+  });
+  const rows: InlineButton[][] = pending.hasCache
+    ? [
+        [button('✅ Clear everything', 'all')],
+        [button('♻️ Clear, keep caches', 'session')],
+      ]
+    : [[button('✅ Clear it', 'all')]];
+  rows.push(
+    withList
+      ? [button('❌ Cancel', 'no'), button('📄 List files', 'list')]
+      : [button('❌ Cancel', 'no')],
+  );
+  return rows;
 }
 
 const USAGE = [
