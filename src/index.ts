@@ -69,7 +69,6 @@ import {
   wrapConsumable,
   approxTokens,
 } from './consumables.js';
-import { logDesignAccessStatus } from './design-probe.js';
 import { LOG_CHECK_INTERVAL_MS, startLogRotation } from './log-rotate.js';
 import { getGodModeStatus, setGodMode } from './godmode.js';
 import { getSimulatorStatus, setSimulator } from './simulator.js';
@@ -945,10 +944,8 @@ async function main(): Promise<void> {
   sweep();
   setInterval(sweep, LOG_CHECK_INTERVAL_MS).unref();
 
-  // Ask once whether this identity can actually reach Claude Design. A missing
-  // scope surfaces in containers only as an absent mcp__design__*, which reads
-  // as "not installed" and sends the agent chasing browser workarounds.
-  void logDesignAccessStatus(DEFAULT_ORG_NAME);
+  // The old Claude Design MCP probe (design-probe.ts) is gone with standalone
+  // Claude Design; design chats now sign in themselves (design-login.ts).
 
   // Graceful shutdown handlers
   const shutdown = async (signal: string) => {
@@ -1340,7 +1337,11 @@ async function main(): Promise<void> {
     // Push the new set into the running session. The agent-runner reports
     // whether it connected. If there's no live container to take it, the next
     // one starts with the new set; a task container is wound down.
-    const live = queue.sendMcpSwitch(chatJid, disabledMcpServers(updated));
+    // Design changes how the container signs in (design-login.ts), which a
+    // running session can't pick up, so it always starts a fresh container.
+    const live =
+      info.id !== 'design' &&
+      queue.sendMcpSwitch(chatJid, disabledMcpServers(updated));
     if (!live) queue.closeStdin(chatJid);
     await channel.sendMessage(
       chatJid,

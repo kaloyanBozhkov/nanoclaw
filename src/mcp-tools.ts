@@ -11,6 +11,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
+import { hasDesignLogin } from './design-login.js';
 import { RegisteredGroup } from './types.js';
 
 export interface McpToolInfo {
@@ -39,7 +40,7 @@ export const TOGGLEABLE_MCP: McpToolInfo[] = [
   {
     id: 'design',
     label: 'Claude Design',
-    description: 'design projects and assets',
+    description: 'designs as claude.ai artifacts (/design, comments)',
     defaultOn: false,
     approxTokens: 13000,
   },
@@ -171,6 +172,9 @@ export function formatResetToolsNote(
 export function mcpUnavailableReason(id: string): string | null {
   if (findMcpTool(id)?.id === 'notion' && !fs.existsSync(NOTION_TOKEN_FILE)) {
     return 'Notion isn’t connected on this Mac yet — run `npm run notion-auth` in the nanoclaw folder first.';
+  }
+  if (findMcpTool(id)?.id === 'design' && !hasDesignLogin()) {
+    return 'Claude Design needs its own claude.ai sign-in first — run `npm run design-login` in the nanoclaw folder.';
   }
   return null;
 }

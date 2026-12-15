@@ -1050,32 +1050,11 @@ async function runQuery(
           } as any,
         }
       : {}),
-    // Claude Design lives on api.anthropic.com, which ANTHROPIC_BASE_URL
-    // already points at the host credential proxy — so the placeholder
-    // Authorization below is swapped for the real OAuth token on the way
-    // out and no credential ever enters the container. Requires the
-    // account to have granted the `agent_design_projects` consent at
-    // claude.ai/design/settings; without it every call returns
-    // {"error":"needs_consent"}.
-    ...(process.env.ANTHROPIC_BASE_URL
-      ? {
-          design: {
-            type: 'http' as const,
-            url: `${process.env.ANTHROPIC_BASE_URL.replace(/\/$/, '')}/v1/design/mcp`,
-            // Send the SAME routing key the host gave this container, so
-            // the proxy resolves it to this chat's Anthropic identity.
-            // Hardcoding a literal here silently authenticated every
-            // group as the default identity, regardless of /switch.
-            headers: {
-              Authorization: `Bearer ${
-                process.env.CLAUDE_CODE_OAUTH_TOKEN ||
-                process.env.ANTHROPIC_API_KEY ||
-                'placeholder'
-              }`,
-            },
-          },
-        }
-      : {}),
+    // Claude Design is no longer an MCP server here. Standalone Claude Design
+    // closed on 2026-12-14; designs are now claude.ai artifacts, served by the
+    // `claude-artifacts` server that Claude Code itself connects when the
+    // session has a real claude.ai login and CLAUDE_CODE_ARTIFACT=1. The host
+    // sets both up only for chats with `/tools design on` (container-runner.ts).
     ...(notionAccessToken
       ? {
           notion: {
@@ -1123,12 +1102,14 @@ async function runQuery(
           'ToolSearch',
           'Skill',
           'NotebookEdit',
+          'Artifact',
+          'ClaudeDesign',
           'mcp__nanoclaw__*',
           'mcp__context7__*',
           'mcp__playwright__*',
           'mcp__pencil__*',
           'mcp__notion__*',
-          'mcp__design__*',
+          'mcp__claude-artifacts__*',
         ],
         // Notion's hosted MCP server (v1.2.0, 2026-08) serves this tool with a
         // top-level `anyOf` in its input schema, which the Anthropic API

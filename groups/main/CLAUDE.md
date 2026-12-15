@@ -36,44 +36,33 @@ Reference documents are **not** loaded here by default. Send `/consume` (or
 **Ask for one when the task needs it — don't improvise around a missing doc.**
 Specifically:
 
-- A `claude.ai/design/p/...` link that will inform code, specs, or issues →
-  say *"run `/consume agents` and I'll use the 📐 Claude Design Briefer"*.
-  The Briefer reads designs through `mcp__design__*`. Never drive a browser or
-  scrape cookies at a `claude.ai/design` URL — that route hits Cloudflare and
-  fails, and it is explicitly forbidden.
+- A Claude Design artifact (`claude.ai/artifact/...`) that will inform code,
+  specs, or issues → say *"run `/consume agents` and I'll use the 📐 Claude
+  Design Briefer"*. Designs are read with `mcp__claude-artifacts__*`. Never
+  drive a browser or scrape cookies at a claude.ai URL — that route hits
+  Cloudflare and fails, and it is explicitly forbidden.
 - A multi-stage build that wants the review pipeline → `/consume agents`.
 - A code-quality or review question → `/consume bible`.
 
 If you find yourself inventing a process that sounds like it should already
 exist, it probably does — ask for `agents` rather than guessing.
 
-## When `mcp__design__*` is missing
+## When the artifact tools are missing
 
-It is **not** uninstalled. The design MCP server is wired into every container
-by the agent-runner whenever `ANTHROPIC_BASE_URL` is set — it is not read from
-the host's `~/.claude.json`, so grepping there proves nothing. An absent tool
-means the server **failed to connect and was silently dropped**.
+Claude Design moved into Claude on 2026-12-14: designs are artifacts, read and
+written with `mcp__claude-artifacts__*`. The old `mcp__design__*` server and
+`claude.ai/design/p/...` links are gone. The artifact tools are only there in a
+chat with `/tools design on` — that gives the container its own claude.ai
+sign-in (data/claude-login/, made with `npm run design-login`), because Claude
+Code switches artifacts off for the credential proxy's routing key.
 
-Do not conclude "the tool doesn't exist in your setup", and do not fall back to
-agent-browser, Chrome profiles, or cookie scraping on a `claude.ai/design` URL.
-Run the probe and report the actual error:
+- Tools missing → design is off for this chat: ask the owner to send
+  `/tools design on`.
+- Design is on but calls fail with a sign-in error → the design login expired:
+  the owner runs `npm run design-login` in the nanoclaw folder.
 
-```
-curl -s -X POST "$ANTHROPIC_BASE_URL/v1/design/mcp" \
-  -H "Authorization: Bearer $CLAUDE_CODE_OAUTH_TOKEN" \
-  -H "content-type: application/json" \
-  -H "accept: application/json, text/event-stream" \
-  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"1"}}}'
-```
-
-| Response | What it means | What to tell the owner |
-|---|---|---|
-| `needs_design_scopes` | The OAuth token predates design access. Consent at claude.ai/design/settings is **not** enough, and re-signing-in won't fix it. | Run `/design-login` in Claude Code, re-mint with `claude setup-token`, update `CLAUDE_CODE_OAUTH_TOKEN` in `.env`, restart nanoclaw. |
-| `needs_consent` | Account hasn't granted design access. | Enable it at claude.ai/design/settings. |
-| `HTTP 200` | Access is fine — the failure is something else. Report the real symptom, don't guess. | — |
-
-The host also probes this at startup; `Claude Design UNAVAILABLE` in the log
-means the same thing.
+Never fall back to agent-browser, Chrome profiles, or cookie scraping on a
+claude.ai URL.
 
 ## Message formatting
 

@@ -198,12 +198,12 @@ ESLint 9 with flat config (`eslint.config.js` at root):
 
 ## Designs
 
-Read Claude Design links with the `mcp__design__*` tools — see the "Claude Design
+Read Claude Design links with the `mcp__claude-artifacts__*` tools (`/tools design on`) — see the "Claude Design
 links" section in the global memory for how. Known project:
 
-| Project | `project_id` |
+| Project | Artifact |
 |---|---|
-| Edit Memory redesign directions — Memory Details (`2d`), Edit Memory (`3a`/`3b`), voice capture (`4a`) | `b8b97c68-caa9-4b47-ac04-b40bd8803ec9` |
+| Edit Memory redesign directions — Memory Details (`2d`), Edit Memory (`3a`/`3b`), voice capture (`4a`) | https://claude.ai/artifact/8YmRxHZjw9PE5rdDgisEhr (was standalone project `b8b97c68-caa9-4b47-ac04-b40bd8803ec9`) |
 
 ## Blueprints
 

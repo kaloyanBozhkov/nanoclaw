@@ -39,6 +39,7 @@ import {
 import { detectAuthMode } from './credential-proxy.js';
 import { isGitSafetyEnabled } from './git-safety.js';
 import { disabledMcpServers, isMcpEnabled } from './mcp-tools.js';
+import { CONTAINER_LOGIN_DIR, prepareDesignLogin } from './design-login.js';
 import { scopedDocsForContainer } from './scoped-docs.js';
 import { prepareSshDir } from './ssh-keys.js';
 import { HostRepo, scheduleHostPrismaSync } from './host-prisma.js';
@@ -210,6 +211,15 @@ function buildVolumeMounts(
     containerPath: '/home/node/.claude',
     readonly: false,
   });
+
+  // Claude Design: chats with /tools design on get a real claude.ai login so
+  // Claude Code's artifact tools work (see design-login.ts). Others get none,
+  // and any link left from an earlier design session is removed.
+  const designLoginMount = prepareDesignLogin(
+    groupSessionsDir,
+    isMcpEnabled(group, 'design'),
+  );
+  if (designLoginMount) mounts.push(designLoginMount);
 
   // Per-group IPC namespace: each group gets its own IPC directory
   // This prevents cross-group privilege escalation via IPC
@@ -552,6 +562,13 @@ function buildContainerArgs(
   artifactMounts: ArtifactMount[] = [],
   orgName?: string,
 ): string[] {
+  // A design chat signs in to claude.ai itself (design-login.ts), so it skips
+  // the credential proxy: a routing key in the environment, or a proxy base
+  // URL, would switch Claude Code's artifact tools off.
+  const designLogin = mounts.some(
+    (m) => m.containerPath === CONTAINER_LOGIN_DIR,
+  );
+
   const args: string[] = ['run', '-i', '--rm', '--name', containerName];
 
   // Pass host timezone so container's local time matches the user's
@@ -560,33 +577,40 @@ function buildContainerArgs(
   // Model the SDK runs the agent on (read by @anthropic-ai/claude-agent-sdk).
   args.push('-e', `ANTHROPIC_MODEL=${model}`);
 
-  // Route API traffic through the credential proxy (containers never see real secrets)
-  args.push(
-    '-e',
-    `ANTHROPIC_BASE_URL=http://${CONTAINER_HOST_GATEWAY}:${CREDENTIAL_PROXY_PORT}`,
-  );
+  if (designLogin) {
+    // Turns on the artifact tools, which are off by default in the Agent SDK.
+    args.push('-e', 'CLAUDE_CODE_ARTIFACT=1');
+    args.push('-e', 'CLAUDE_CODE_ARTIFACT_AUTO_OPEN=0');
+  } else {
+    // Route API traffic through the credential proxy (containers never see real secrets)
+    args.push(
+      '-e',
+      `ANTHROPIC_BASE_URL=http://${CONTAINER_HOST_GATEWAY}:${CREDENTIAL_PROXY_PORT}`,
+    );
+
+    // Mirror the host's auth method with a placeholder value.
+    // API key mode: SDK sends x-api-key, proxy replaces with real key.
+    // OAuth mode:   SDK exchanges placeholder token for temp API key,
+    //               proxy injects real OAuth token on that exchange request.
+    // The container is handed a routing key, never a credential: the proxy maps
+    // `nanoclaw:<org>` to the secret for the identity this chat runs as. Which
+    // header carries it depends on that org's auth mode, not the host's.
+    const org = resolveGroupOrg(orgName);
+    const orgAuthMode = org?.authMode ?? detectAuthMode();
+    const credential = org ? orgPlaceholder(org.name) : 'placeholder';
+    if (orgAuthMode === 'api-key') {
+      args.push('-e', `ANTHROPIC_API_KEY=${credential}`);
+    } else {
+      args.push('-e', `CLAUDE_CODE_OAUTH_TOKEN=${credential}`);
+    }
+  }
+
   // Claude Code turns tool search (deferred MCP tool schemas) off when the
   // base URL isn't a first-party Anthropic host, unless told the proxy passes
   // tool_reference blocks through. Ours forwards bodies untouched. Without
   // it every MCP schema rides on every request — Notion alone is ~70k
   // tokens — and chats with several MCP servers thrash autocompact.
   args.push('-e', 'ENABLE_TOOL_SEARCH=true');
-
-  // Mirror the host's auth method with a placeholder value.
-  // API key mode: SDK sends x-api-key, proxy replaces with real key.
-  // OAuth mode:   SDK exchanges placeholder token for temp API key,
-  //               proxy injects real OAuth token on that exchange request.
-  // The container is handed a routing key, never a credential: the proxy maps
-  // `nanoclaw:<org>` to the secret for the identity this chat runs as. Which
-  // header carries it depends on that org's auth mode, not the host's.
-  const org = resolveGroupOrg(orgName);
-  const orgAuthMode = org?.authMode ?? detectAuthMode();
-  const credential = org ? orgPlaceholder(org.name) : 'placeholder';
-  if (orgAuthMode === 'api-key') {
-    args.push('-e', `ANTHROPIC_API_KEY=${credential}`);
-  } else {
-    args.push('-e', `CLAUDE_CODE_OAUTH_TOKEN=${credential}`);
-  }
 
   // Pass GitHub token for git/gh CLI access inside containers
   // Prefer live token from `gh auth token` so scope refreshes propagate automatically,
