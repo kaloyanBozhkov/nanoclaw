@@ -197,3 +197,39 @@ export function formatToolsStatus(group: RegisteredGroup): string {
   );
   return lines.join('\n');
 }
+
+/** Tapped on the "waiting" message to stop the agent and resume it. */
+export const RESUME_REACTION = '🔄';
+
+/**
+ * Reply to a tool switch that needs a new session while one is still open.
+ * The old session only ends once its turn and background agents are done.
+ */
+export function formatToolWaiting(
+  label: string,
+  enabled: boolean,
+  session: { idle: boolean; isTask: boolean },
+): string {
+  const head = `${enabled ? '🟢' : '⚪️'} ${label} ${enabled ? 'ON' : 'OFF'} for this chat, but the session that's open now can't pick it up.`;
+  if (session.isTask) {
+    return `${head}\n\n⏳ A scheduled task is running. This applies from the next session, once the task ends.`;
+  }
+  return [
+    head,
+    '',
+    session.idle
+      ? '⏳ Waiting for it to close. That takes about 15 seconds, or longer if background agents are still working.'
+      : '⏳ An agent is still working, so this waits until it finishes.',
+    'Until then, your messages still go to the old session.',
+    '',
+    `Don't want to wait? Tap ${RESUME_REACTION} to stop the agent now and have it resume in a new session. Any step it's in the middle of is cut off.`,
+  ].join('\n');
+}
+
+/** What the new session is told after a RESUME_REACTION tap. */
+export function formatToolResumePrompt(
+  label: string,
+  enabled: boolean,
+): string {
+  return `Please resume what you were doing. I had to ${enabled ? 'enable' : 'switch off'} the ${label} tools, and that's why you were switched off. Background agents and commands you had running were stopped too, so check what state they left things in before you continue.`;
+}

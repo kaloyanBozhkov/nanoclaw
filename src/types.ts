@@ -154,6 +154,15 @@ export interface Channel {
   sendPhoto?(jid: string, filePath: string, caption?: string): Promise<void>;
   // Optional: remove a message from the chat (e.g. one that held a secret).
   deleteMessage?(jid: string, messageId: string): Promise<void>;
+  // Optional: send a message with one emoji the owner can tap to act on it.
+  // `onTap` runs at most once. Resolves to false when the emoji couldn't be
+  // offered, i.e. the message wasn't sent.
+  sendTapAction?(
+    jid: string,
+    text: string,
+    emoji: string,
+    onTap: () => Promise<void>,
+  ): Promise<boolean>;
   // Optional: typing indicator. Channels that support it implement it.
   setTyping?(jid: string, isTyping: boolean): Promise<void>;
   // Optional: sync group/chat names from the platform.

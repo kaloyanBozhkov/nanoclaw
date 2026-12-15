@@ -80,7 +80,10 @@ import {
   disabledMcpServers,
   findMcpTool,
   formatToolsStatus,
+  formatToolResumePrompt,
+  formatToolWaiting,
   isMcpEnabled,
+  RESUME_REACTION,
   mcpUnavailableReason,
   TOGGLEABLE_MCP,
   withMcpSetting,
@@ -173,6 +176,13 @@ let messageLoopRunning = false;
  * command useless at the start of a session.
  */
 const pendingConsumables: Record<string, string[]> = {};
+
+/**
+ * Prompt for a chat's next session, set when the owner stops an agent only to
+ * restart it (see handleToolsCommand). Starts a session even with no new
+ * messages. Used once and never retried, so /stop still stops a resumed agent.
+ */
+const pendingResumes: Record<string, string> = {};
 
 const channels: Channel[] = [];
 const queue = new GroupQueue();
@@ -273,10 +283,12 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
     ASSISTANT_NAME,
   );
 
-  if (missedMessages.length === 0) return true;
+  const resumePrompt = pendingResumes[chatJid];
+  delete pendingResumes[chatJid];
+  if (missedMessages.length === 0 && !resumePrompt) return true;
 
   // For non-main groups, check if trigger is required and present
-  if (!isMainGroup && group.requiresTrigger !== false) {
+  if (!resumePrompt && !isMainGroup && group.requiresTrigger !== false) {
     const allowlistCfg = loadSenderAllowlist();
     const hasTrigger = missedMessages.some(
       (m) =>
@@ -288,22 +300,34 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
 
   const queuedDocs = pendingConsumables[chatJid] ?? [];
   delete pendingConsumables[chatJid];
-  const prompt = [...queuedDocs, formatMessages(missedMessages, TIMEZONE)].join(
-    '\n\n',
-  );
+  const prompt = [
+    ...queuedDocs,
+    ...(resumePrompt ? [resumePrompt] : []),
+    ...(missedMessages.length > 0
+      ? [formatMessages(missedMessages, TIMEZONE)]
+      : []),
+  ].join('\n\n');
 
   // Advance cursor so the piping path in startMessageLoop won't re-fetch
   // these messages. Save the old cursor so we can roll back on error.
   const previousCursor = lastAgentTimestamp[chatJid] || '';
-  lastAgentTimestamp[chatJid] =
-    missedMessages[missedMessages.length - 1].timestamp;
-  saveState();
+  if (missedMessages.length > 0) {
+    lastAgentTimestamp[chatJid] =
+      missedMessages[missedMessages.length - 1].timestamp;
+    saveState();
+  }
 
   logger.info(
-    { group: group.name, messageCount: missedMessages.length },
+    {
+      group: group.name,
+      messageCount: missedMessages.length,
+      resuming: !!resumePrompt,
+    },
     'Processing messages',
   );
-  telegramRelay?.noteBatch(chatJid, missedMessages);
+  if (missedMessages.length > 0) {
+    telegramRelay?.noteBatch(chatJid, missedMessages);
+  }
 
   // Track idle timer for closing stdin when agent is idle
   let idleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -985,8 +1009,17 @@ async function main(): Promise<void> {
       { chatJid, containerName: info.containerName },
       '/stop received, killing container',
     );
+    killContainer(chatJid, info);
 
-    // Graceful runtime stop first, force-kill the host child as a fallback.
+    await channel.sendMessage(chatJid, formatStopSummary(activity));
+    return true;
+  }
+
+  // Graceful runtime stop first, force-kill the host child as a fallback.
+  function killContainer(
+    chatJid: string,
+    info: NonNullable<ReturnType<typeof queue.getActiveContainer>>,
+  ): void {
     exec(stopContainer(info.containerName), { timeout: 10000 }, (err) => {
       if (err && !info.proc.killed) {
         logger.warn(
@@ -996,9 +1029,36 @@ async function main(): Promise<void> {
         info.proc.kill('SIGKILL');
       }
     });
+  }
 
-    await channel.sendMessage(chatJid, formatStopSummary(activity));
-    return true;
+  /**
+   * Stop the session in `containerName` and start a new one that carries on,
+   * opening with `prompt`. Does nothing when that session has already ended.
+   */
+  async function stopAndResume(
+    chatJid: string,
+    containerName: string,
+    prompt: string,
+  ): Promise<void> {
+    const channel = findChannel(channels, chatJid);
+    const info = queue.getActiveContainer(chatJid);
+    if (!info || info.containerName !== containerName) {
+      await channel?.sendMessage(
+        chatJid,
+        'That session already ended, so there was nothing to stop. The change applies from your next message.',
+      );
+      return;
+    }
+    logger.info({ chatJid, containerName }, 'Stopping agent to resume it');
+    // Queued before the kill: the queue starts the next session as soon as
+    // this container exits.
+    pendingResumes[chatJid] = prompt;
+    queue.enqueueMessageCheck(chatJid);
+    killContainer(chatJid, info);
+    await channel?.sendMessage(
+      chatJid,
+      '🔄 Stopped the agent. Resuming it in a new session…',
+    );
   }
 
   // /info — non-destructive status report. Shows what the main agent and any
@@ -1343,6 +1403,27 @@ async function main(): Promise<void> {
       info.id !== 'design' &&
       queue.sendMcpSwitch(chatJid, disabledMcpServers(updated));
     if (!live) queue.closeStdin(chatJid);
+
+    // A session that's still open keeps its old tools until it ends, which
+    // can take a while. Say so, and offer to restart it right away.
+    const open = live
+      ? undefined
+      : queue.listActive().find((a) => a.groupJid === chatJid);
+    if (open) {
+      const text = formatToolWaiting(info.label, enabled, open);
+      const offered =
+        !open.isTask &&
+        (await channel.sendTapAction?.(chatJid, text, RESUME_REACTION, () =>
+          stopAndResume(
+            chatJid,
+            open.containerName,
+            formatToolResumePrompt(info.label, enabled),
+          ),
+        ));
+      if (!offered) await channel.sendMessage(chatJid, text);
+      return;
+    }
+
     await channel.sendMessage(
       chatJid,
       live

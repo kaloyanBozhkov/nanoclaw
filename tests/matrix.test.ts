@@ -620,6 +620,24 @@ describe('MatrixChannel', () => {
       expect(sentBodies(client).at(-1)).toContain('nothing was deleted');
     });
 
+    it('a tap action runs once, for the owner and its own emoji only', async () => {
+      const onTap = vi.fn().mockResolvedValue(undefined);
+      expect(await ch.sendTapAction(JID, 'Waiting', '🔄', onTap)).toBe(true);
+      const seeded = client.sendEvent.mock.calls
+        .filter((c) => c[1] === 'm.reaction')
+        .map((c) => c[2]['m.relates_to'].key);
+      expect(seeded).toEqual(['🔄']);
+
+      await react('🔄', '@other:test');
+      await react('✅');
+      await react('🔄', '@owner:test', '$somethingElse');
+      expect(onTap).not.toHaveBeenCalled();
+
+      await react('🔄');
+      await react('🔄');
+      expect(onTap).toHaveBeenCalledTimes(1);
+    });
+
     it('/new keep clears the session but not caches', async () => {
       await say('/new');
       await say('keep');

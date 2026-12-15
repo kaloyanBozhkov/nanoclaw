@@ -8,7 +8,10 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nanoclaw-host-prisma-'));
 const STATE_PATH = path.join(tmp, 'host-prisma.json');
 
-vi.mock('../src/config.js', () => ({ HOST_PRISMA_STATE_PATH: STATE_PATH }));
+vi.mock('../src/config.js', () => ({
+  HOST_PRISMA_STATE_PATH: STATE_PATH,
+  DATA_DIR: tmp,
+}));
 
 const { parseGenerators, prismaOutputDirs } =
   await import('../src/prisma-schema.js');

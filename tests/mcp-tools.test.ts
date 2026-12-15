@@ -8,6 +8,9 @@ import {
   isMcpEnabled,
   withMcpSetting,
   withResetToolDefaults,
+  formatToolResumePrompt,
+  formatToolWaiting,
+  RESUME_REACTION,
 } from '../src/mcp-tools.js';
 import { formatHelp } from '../src/help.js';
 import type { RegisteredGroup } from '../src/types.js';
@@ -111,6 +114,35 @@ describe('mcp tool switches', () => {
     expect(quiet).not.toContain('Just switched off');
     expect(formatResetToolsNote(group(), ['Notion'])).toContain(
       'Just switched off: Notion',
+    );
+  });
+});
+
+describe('switching a tool while a session is open', () => {
+  it('offers the stop-and-resume tap when an agent is working', () => {
+    const text = formatToolWaiting('Claude Design', true, {
+      idle: false,
+      isTask: false,
+    });
+    expect(text).toContain('waits until it finishes');
+    expect(text).toContain(`Tap ${RESUME_REACTION}`);
+  });
+
+  it('does not offer to stop a scheduled task', () => {
+    const text = formatToolWaiting('Claude Design', true, {
+      idle: false,
+      isTask: true,
+    });
+    expect(text).toContain('scheduled task');
+    expect(text).not.toContain(RESUME_REACTION);
+  });
+
+  it('tells the resumed agent why it was stopped', () => {
+    expect(formatToolResumePrompt('Claude Design', true)).toContain(
+      'Please resume what you were doing. I had to enable the Claude Design tools',
+    );
+    expect(formatToolResumePrompt('Claude Design', false)).toContain(
+      'I had to switch off the Claude Design tools',
     );
   });
 });

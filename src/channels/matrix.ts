@@ -298,6 +298,9 @@ const RECENT_RUNS_KEPT = 5;
 /** Run messages whose ❌/📄 reactions are remembered (oldest dropped). */
 const RUN_MESSAGES_KEPT = 300;
 
+/** Untapped sendTapAction messages remembered (oldest dropped). */
+const TAP_ACTIONS_KEPT = 100;
+
 /** A `/restart-nanoclaw` waiting on confirmation because agents are running. */
 interface PendingRestart {
   senderId: string;
@@ -423,6 +426,11 @@ export class MatrixChannel implements Channel {
    * exact run even after numbering restarts. Insertion-ordered, oldest dropped.
    */
   private runMessages = new Map<string, HostRun>();
+  /** sendTapAction messages still waiting for a tap, keyed by event ID. */
+  private tapActions = new Map<
+    string,
+    { emoji: string; onTap: () => Promise<void> }
+  >();
   /** Finished runs per chat, newest last, for /run-logs after the fact. */
   private recentRuns = new Map<string, HostRun[]>();
 
@@ -824,6 +832,19 @@ export class MatrixChannel implements Channel {
         await this.postRunLogs(chatJid, tapped);
         return;
       }
+    }
+
+    const action = this.tapActions.get(rel.event_id);
+    if (action) {
+      if (
+        isOwnerSender(ev.sender, false) &&
+        lookupReaction({ [action.emoji]: true }, rel.key)
+      ) {
+        // Dropped first, so a second tap can't run it again.
+        this.tapActions.delete(rel.event_id);
+        await action.onTap();
+      }
+      return;
     }
 
     const runChoice = this.pendingRunChoices.get(chatJid);
@@ -1605,6 +1626,21 @@ export class MatrixChannel implements Channel {
       messageId,
       'Removed by NanoClaw',
     );
+  }
+
+  async sendTapAction(
+    jid: string,
+    text: string,
+    emoji: string,
+    onTap: () => Promise<void>,
+  ): Promise<boolean> {
+    const eventId = await this.sendPrompt(jid, text, [emoji]);
+    if (!eventId) return false;
+    this.tapActions.set(eventId, { emoji, onTap });
+    if (this.tapActions.size > TAP_ACTIONS_KEPT) {
+      this.tapActions.delete(this.tapActions.keys().next().value!);
+    }
+    return true;
   }
 
   /** Send a prompt and seed one reaction per choice; returns its event ID. */
