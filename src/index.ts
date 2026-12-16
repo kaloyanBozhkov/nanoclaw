@@ -25,6 +25,7 @@ import {
 } from './config.js';
 import { stopContainer } from './container-runtime.js';
 import { startCredentialProxy } from './credential-proxy.js';
+import { startDesignLoginKeeper } from './design-login.js';
 import './channels/index.js';
 import {
   getChannelFactory,
@@ -969,7 +970,9 @@ async function main(): Promise<void> {
   setInterval(sweep, LOG_CHECK_INTERVAL_MS).unref();
 
   // The old Claude Design MCP probe (design-probe.ts) is gone with standalone
-  // Claude Design; design chats now sign in themselves (design-login.ts).
+  // Claude Design; design chats now sign in themselves (design-login.ts), and
+  // the host keeps that shared login renewed so they never race to renew it.
+  startDesignLoginKeeper();
 
   // Graceful shutdown handlers
   const shutdown = async (signal: string) => {

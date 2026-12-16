@@ -32,7 +32,7 @@ const KEYCHAIN_SERVICE = 'Claude Code-credentials';
 /** Re-read this often at most, so Claude Code's own refreshes get picked up. */
 const CACHE_TTL_MS = 60_000;
 /** Claude Code's OAuth token endpoint (`TOKEN_URL` in the CLI bundle). */
-const TOKEN_URL = 'https://platform.claude.com/v1/oauth/token';
+export const TOKEN_URL = 'https://platform.claude.com/v1/oauth/token';
 /**
  * Refresh this long before expiry. Claude Code refreshes only once a token is
  * (nearly) expired, so getting in well ahead means it finds a fresh token and
