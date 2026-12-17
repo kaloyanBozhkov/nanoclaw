@@ -14,7 +14,7 @@
   clients/
     eventwoo-default-public/  ← public org website template
   packages/
-    sdk/                 ← @eventwoo/sdk (published to npm)
+    sdk/                 ← @eventwoo/sdk (workspace-only, not published)
 ```
 
 - *eventwoo/* deploys to Vercel project `eventwoo` (wip-ticket-wallet branch = staging)
@@ -22,6 +22,7 @@
 - *packages/sdk/* — SDK changes trigger both deployments
 - Production platform is Vercel project `hive-fam` tracking `main` (live since 2026-11-14)
 - **Since 2026-11-14: work directly on `main`** (production, Vercel `hive-fam`); staging (`wip-ticket-wallet`, staging.eventwoo.com) is parked until the owner revives it
+- **Auto-deploy is off everywhere (since 2026-12-08).** Merging never releases. Release with `pnpm update:clients [key,key]` (templates) and `pnpm update:eventwoo` (the platform); see "Releases" in the repo CLAUDE.md. **After merging a major PR, ask the owner in one message what would be released and whether to release now.** Skip the question if they already said "merge and release", or for docs/scripts/tests-only changes.
 
 ## Project Context
 Multi-tenant event & ticketing SaaS platform built with Next.js App Router. Each organization gets its own domain (mapped in `src/server/config.ts`). The platform dashboard lives on `eventwoo.com` (and `localhost` in dev). Organizations manage events, sell tickets, create coupons, scan QR codes, handle payments via Stripe, and more.
@@ -130,18 +131,18 @@ This project has **two separate authentication systems**. Understanding which on
 
 ### 1. Staff auth (legacy)
 - JWT stored in cookie `hive-fam-jwt`
-- Used by `/staff/*` routes and `src/server/actions/coupon.ts`, etc.
+- Used by `/staff/login`, `/staff/verify` and as `getDashboardUser()`'s fallback (`/validate/[id]` goes through `getScannerUser`: `getDashboardUser` + the check-in roles, re-read from the DB, so either auth system works); `src/server/actions/coupon.ts` keeps only the public coupon checks. The legacy `/staff/manage` portal is retired (its URLs 308 to the dashboard)
 - Auth check: `getJWTUser()` from `src/server/auth/getJWTUser.ts`
-- Role gates: `isManagerOrAbove()`, `isAdminOrAbove()` from `src/server/auth/roleGates.ts`
+- Role gates: `requireOrgRole(orgId, MANAGER_PLUS)` from `src/server/auth/requireOrgRole.ts`
 - Roles: Prisma `Role` enum — `KOKO`, `ADMIN`, `EVENT_MANAGER`, `TICKET_SCANNER`
 
 ### 2. Platform auth (dashboard)
 - JWT stored in cookie `platform-auth-token`
 - Magic link login flow (email → verify → JWT)
 - Used by `/dashboard/*` routes
-- Auth check: `getPlatformUser()` + `getDashboardUser(orgId)` from `src/server/actions/platform/`
+- Auth check: `getPlatformUser()` (`src/server/actions/platform/getPlatformUser.core.ts`) + `getDashboardUser(orgId)` (`src/server/actions/platform/getDashboardUser.core.ts`), both server-only
 - Roles: `DashboardUserRole` = `"OWNER" | Role` — includes org ownership
-- Permission groups: `ADMIN_PLUS`, `MANAGER_PLUS`, `ALL_ROLES` from `src/server/actions/platform/rolePermissions.ts`
+- Permission groups: `ADMIN_PLUS`, `MANAGER_PLUS`, `ALL_ROLES` from `src/utils/rolePermissions.ts`; the dashboard section map (`SECTION_PERMISSIONS`, `canAccessSection`) from `src/utils/sectionPermissions.ts` (both client-safe)
 
 **Important:** `getDashboardUser()` supports BOTH auth systems — it checks platform auth first, then falls back to staff JWT. When writing dashboard server actions, always use `getDashboardUser()`, never `getJWTUser()` directly, or platform-only users will get redirected to `/staff/login`.
 
@@ -168,16 +169,18 @@ See `src/env.js` for full schema with optional vars (Apple Wallet, Google Wallet
 - Tables: `TableName.table.tsx`
 
 ### Server actions & queries
-- Actions live in `src/server/actions/`, grouped by feature folder
+- All server actions live in `src/server/actions/<feature>/`, grouped in folders by category — **never** in page-level `_actions.ts` files
+- **One action per file**, named `<verbNoun>.action.ts` (e.g. `getCoupons.action.ts`, `createCoupon.action.ts`). CRUD is split by operation.
+- **`"use server"` files may ONLY export server actions** — no `type`/`const`/schema exports
+- Business logic shared by several actions goes in `<name>.core.ts` next to them, starting with `import "server-only"` and never `"use server"` (a `"use server"` file makes every export a public endpoint)
 - Actions should NOT contain raw DB queries — import from `src/server/queries/` instead
 - Queries live in `src/server/queries/`, one file per operation or folder per domain
-- CRUD operations for a category should be split into separate files with an index export
 - Always check if an existing action/query does what you need before creating a new one
 
 ### Dashboard server actions
-- Dashboard-specific actions go in page-level `_actions.ts` files (e.g., `src/app/(platform)/dashboard/.../coupons/_actions.ts`)
-- These use `getDashboardUser()` for auth, NOT `isManagerOrAbove()`
-- Use `.bind(null, orgId)` to create serializable server actions for client components
+- Dashboard actions go in `src/server/actions/<feature>/<verbNoun>.action.ts`, NOT page-level `_actions.ts`
+- These use `getDashboardUser()` / `requireOrgRole()` for auth, never `getJWTUser()` directly
+- Use `.bind(null, orgId)` to create serializable server actions for client components — preserve the `(orgId, input)` signature so binds keep working
 - Never pass plain arrow functions as props from server to client components
 
 ### Frontend components (Atomic pattern)

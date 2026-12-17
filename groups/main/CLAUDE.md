@@ -53,13 +53,14 @@ Claude Design moved into Claude on 2026-12-14: designs are artifacts, read and
 written with `mcp__claude-artifacts__*`. The old `mcp__design__*` server and
 `claude.ai/design/p/...` links are gone. The artifact tools are only there in a
 chat with `/tools design on` — that gives the container its own claude.ai
-sign-in (data/claude-login/, made with `npm run design-login`), because Claude
+sign-in (data/claude-login/<org>/, one per Anthropic org, made with
+`npm run design-login -- <org>`), because Claude
 Code switches artifacts off for the credential proxy's routing key.
 
 - Tools missing → design is off for this chat: ask the owner to send
   `/tools design on`.
 - Design is on but calls fail with a sign-in error → the design login expired:
-  the owner runs `npm run design-login` in the nanoclaw folder.
+  the owner runs `npm run design-login -- <org>` (the chat's `/org`) in the nanoclaw folder.
 
 Never fall back to agent-browser, Chrome profiles, or cookie scraping on a
 claude.ai URL.

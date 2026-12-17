@@ -11,6 +11,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
+import { resolveGroupOrg } from './config.js';
 import { hasDesignLogin } from './design-login.js';
 import { RegisteredGroup } from './types.js';
 
@@ -168,14 +169,23 @@ export function formatResetToolsNote(
   return lines.join('\n');
 }
 
+/** Why this chat's org can't use design, or null. */
+export function designLoginMissing(group: RegisteredGroup): string | null {
+  const org = resolveGroupOrg(group.containerConfig?.org)?.name;
+  if (org && hasDesignLogin(org)) return null;
+  const name = org ?? '<org>';
+  return `Claude Design needs its own claude.ai sign-in for ${name} — run \`npm run design-login -- ${name}\` in the nanoclaw folder.`;
+}
+
 /** Why a server can't be turned on right now, or null. */
-export function mcpUnavailableReason(id: string): string | null {
+export function mcpUnavailableReason(
+  id: string,
+  group: RegisteredGroup,
+): string | null {
   if (findMcpTool(id)?.id === 'notion' && !fs.existsSync(NOTION_TOKEN_FILE)) {
     return 'Notion isn’t connected on this Mac yet — run `npm run notion-auth` in the nanoclaw folder first.';
   }
-  if (findMcpTool(id)?.id === 'design' && !hasDesignLogin()) {
-    return 'Claude Design needs its own claude.ai sign-in first — run `npm run design-login` in the nanoclaw folder.';
-  }
+  if (findMcpTool(id)?.id === 'design') return designLoginMissing(group);
   return null;
 }
 
@@ -190,6 +200,8 @@ export function formatToolsStatus(group: RegisteredGroup): string {
   lines.push(
     `🔒 nanoclaw (${formatTokens(NANOCLAW_APPROX_TOKENS)} tokens) — chat & scheduling: always on`,
   );
+  const noLogin = isMcpEnabled(group, 'design') && designLoginMissing(group);
+  if (noLogin) lines.push('', `⚠️ design is on but inactive. ${noLogin}`);
   lines.push(
     '',
     'Token sizes are the full cost if every tool in a server is loaded. With tool search, a tool costs next to nothing until the agent actually uses it.',

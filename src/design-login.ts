@@ -10,18 +10,21 @@
  * instead of the routing key, and talks to Anthropic directly, not through the
  * proxy.
  *
- * The login is created once with `npm run design-login` and lives in
- * data/claude-login/ (gitignored). It's separate from the Mac's own login, so
- * the two never sign each other out. Every design chat shares it: the folder is
+ * There is one login per Anthropic org, so /switch moves a design chat to
+ * another account like any other chat. Each is created once with
+ * `npm run design-login -- <org>` and lives in data/claude-login/<org>/
+ * (gitignored), separate from the Mac's own login so the two never sign each
+ * other out. Design chats on the same org share it: that org's folder is
  * mounted into the container and the group's .claude/.credentials.json is a
- * symlink to it.
+ * symlink to it. A chat whose org has no login runs without design; it never
+ * borrows another org's account.
  *
  * Refresh tokens rotate: once one container renews, every other container's
  * refresh token is dead, and Claude Code answers a failed renewal by emptying
  * its credentials file. Claude Code also saves a renewal as a plain file over
  * the symlink, so the new token stays in that one group. Two defences:
  *
- * - The host renews the shared login itself, well before it expires
+ * - The host renews each shared login itself, well before it expires
  *   (startDesignLoginKeeper), so containers always find a fresh token and
  *   never renew it themselves.
  * - A group's plain file is copied back to the shared login only when it is a
@@ -34,15 +37,31 @@
 import fs from 'fs';
 import path from 'path';
 
-import { DATA_DIR } from './config.js';
+import { DATA_DIR, DEFAULT_ORG_NAME } from './config.js';
 import { TOKEN_URL } from './design-credential.js';
 import { logger } from './logger.js';
 
 export const DESIGN_LOGIN_DIR = path.join(DATA_DIR, 'claude-login');
-export const DESIGN_LOGIN_FILE = path.join(
-  DESIGN_LOGIN_DIR,
-  '.credentials.json',
-);
+const CREDENTIALS = '.credentials.json';
+
+export function designLoginDir(org: string): string {
+  return path.join(DESIGN_LOGIN_DIR, org);
+}
+
+export function designLoginFile(org: string): string {
+  return path.join(designLoginDir(org), CREDENTIALS);
+}
+
+/** Orgs that have a login on disk. */
+function loggedInOrgs(): string[] {
+  try {
+    return fs
+      .readdirSync(DESIGN_LOGIN_DIR)
+      .filter((org) => !org.startsWith('.') && hasDesignLogin(org));
+  } catch {
+    return [];
+  }
+}
 export const CONTAINER_LOGIN_DIR = '/home/node/.claude-login';
 const CONTAINER_LOGIN_FILE = `${CONTAINER_LOGIN_DIR}/.credentials.json`;
 const SESSIONS_DIR = path.join(DATA_DIR, 'sessions');
@@ -64,6 +83,7 @@ interface OAuthLogin {
   refreshTokenExpiresAt?: number;
   scopes?: string[];
   accountUuid?: string;
+  organizationUuid?: string;
   [key: string]: unknown;
 }
 
@@ -72,8 +92,8 @@ interface LoginFile {
   [key: string]: unknown;
 }
 
-export function hasDesignLogin(): boolean {
-  return fs.existsSync(DESIGN_LOGIN_FILE);
+export function hasDesignLogin(org: string): boolean {
+  return fs.existsSync(designLoginFile(org));
 }
 
 function readLogin(file: string): LoginFile | null {
@@ -92,6 +112,10 @@ export function isUsableLogin(login: LoginFile | null): boolean {
   );
 }
 
+function differs(a?: string, b?: string): boolean {
+  return !!a && !!b && a !== b;
+}
+
 /**
  * Whether `candidate` should replace `current` as the shared login: it must
  * be usable and unexpired, belong to the same account, and expire later. An emptied file
@@ -107,40 +131,72 @@ export function isBetterLogin(
   if (c.expiresAt! <= Date.now()) return false;
   if (!isUsableLogin(current)) return true;
   const s = current!.claudeAiOauth!;
-  if (c.accountUuid && s.accountUuid && c.accountUuid !== s.accountUuid) {
-    return false;
-  }
+  // One email can belong to several orgs, so both ids have to agree.
+  if (differs(c.accountUuid, s.accountUuid)) return false;
+  if (differs(c.organizationUuid, s.organizationUuid)) return false;
   return c.expiresAt! > s.expiresAt!;
 }
 
 /** Write next to the target and rename, so readers never see half a file. */
-function writeLoginAtomic(login: LoginFile): void {
-  const tmp = `${DESIGN_LOGIN_FILE}.tmp-${process.pid}`;
+function writeLoginAtomic(file: string, login: LoginFile): void {
+  const tmp = `${file}.tmp-${process.pid}`;
   fs.writeFileSync(tmp, JSON.stringify(login), { mode: 0o600 });
-  fs.renameSync(tmp, DESIGN_LOGIN_FILE);
+  fs.renameSync(tmp, file);
 }
 
 /**
- * Copy a group's plain credentials file to the shared login if it holds a
- * better sign-in. Returns true when it did.
+ * Copy a group's plain credentials file over the shared login it came from,
+ * if it holds a better sign-in. The group may have switched org since the file
+ * was written, so the account ids pick the login, not the group's setting.
+ * Returns the org that was updated.
  */
-function adoptIfBetter(file: string): boolean {
+function adoptIfBetter(file: string): string | null {
   const candidate = readLogin(file);
-  if (!isBetterLogin(candidate, readLogin(DESIGN_LOGIN_FILE))) return false;
-  writeLoginAtomic(candidate!);
-  return true;
+  const orgs = loggedInOrgs();
+  for (const org of orgs) {
+    const current = readLogin(designLoginFile(org));
+    const c = candidate?.claudeAiOauth;
+    const s = current?.claudeAiOauth;
+    // With several logins, "not different" isn't enough to tell them apart.
+    const sameIds =
+      !!c?.organizationUuid && c.organizationUuid === s?.organizationUuid;
+    if (orgs.length > 1 && !sameIds) continue;
+    if (!isBetterLogin(candidate, current)) continue;
+    writeLoginAtomic(designLoginFile(org), candidate!);
+    return org;
+  }
+  return null;
 }
 
 /**
- * Point the group's Claude config at the shared login (enabled) or remove it
+ * Move the single login made before there was one per org to the default
+ * org's folder.
+ */
+export function migrateDesignLogin(): void {
+  const legacy = path.join(DESIGN_LOGIN_DIR, CREDENTIALS);
+  if (!fs.existsSync(legacy) || hasDesignLogin(DEFAULT_ORG_NAME)) return;
+  fs.mkdirSync(designLoginDir(DEFAULT_ORG_NAME), {
+    recursive: true,
+    mode: 0o700,
+  });
+  fs.renameSync(legacy, designLoginFile(DEFAULT_ORG_NAME));
+  logger.info(
+    { org: DEFAULT_ORG_NAME },
+    'Design login: moved the shared login to the default org',
+  );
+}
+
+/**
+ * Point the group's Claude config at its org's login (enabled) or remove it
  * (disabled). Returns the mount the container needs, or null when it gets no
  * login.
  */
 export function prepareDesignLogin(
   groupSessionsDir: string,
   enabled: boolean,
+  org: string | undefined,
 ): { hostPath: string; containerPath: string; readonly: boolean } | null {
-  const link = path.join(groupSessionsDir, '.credentials.json');
+  const link = path.join(groupSessionsDir, CREDENTIALS);
   let stat: fs.Stats | undefined;
   try {
     stat = fs.lstatSync(link);
@@ -151,33 +207,31 @@ export function prepareDesignLogin(
   if (stat?.isFile()) {
     // A renewal wrote a plain file over the link. Keep it only if it's a
     // real, later sign-in; an emptied one is dropped.
-    if (hasDesignLogin()) {
-      try {
-        if (adoptIfBetter(link)) {
-          logger.info({ link }, 'Design login: kept a renewed sign-in');
-        } else {
-          logger.info(
-            { link },
-            'Design login: dropped an emptied or older sign-in',
-          );
-        }
-      } catch (err) {
-        logger.warn(
-          { err, link },
-          'Design login: could not keep renewed sign-in',
+    try {
+      if (adoptIfBetter(link)) {
+        logger.info({ link }, 'Design login: kept a renewed sign-in');
+      } else {
+        logger.info(
+          { link },
+          'Design login: dropped an emptied or older sign-in',
         );
       }
+    } catch (err) {
+      logger.warn(
+        { err, link },
+        'Design login: could not keep renewed sign-in',
+      );
     }
     fs.rmSync(link, { force: true });
     stat = undefined;
   }
 
-  const ready = enabled && hasDesignLogin();
-  if (!ready) {
+  if (!enabled || !org || !hasDesignLogin(org)) {
     if (stat) fs.rmSync(link, { force: true });
     if (enabled) {
       logger.warn(
-        'design is on but data/claude-login/.credentials.json is missing — run `npm run design-login`',
+        { org },
+        'design is on but this org has no design login — run `npm run design-login -- <org>`',
       );
     }
     return null;
@@ -188,7 +242,7 @@ export function prepareDesignLogin(
     fs.symlinkSync(CONTAINER_LOGIN_FILE, link);
   }
   return {
-    hostPath: DESIGN_LOGIN_DIR,
+    hostPath: designLoginDir(org),
     containerPath: CONTAINER_LOGIN_DIR,
     readonly: false,
   };
@@ -207,11 +261,15 @@ export function adoptRenewedLogins(): void {
     return;
   }
   for (const group of groups) {
-    const file = path.join(SESSIONS_DIR, group, '.claude', '.credentials.json');
+    const file = path.join(SESSIONS_DIR, group, '.claude', CREDENTIALS);
     try {
       if (!fs.lstatSync(file).isFile()) continue;
-      if (adoptIfBetter(file)) {
-        logger.info({ group }, 'Design login: adopted a renewal from a chat');
+      const org = adoptIfBetter(file);
+      if (org) {
+        logger.info(
+          { group, org },
+          'Design login: adopted a renewal from a chat',
+        );
       }
     } catch {
       // No file, or unreadable — nothing to adopt.
@@ -255,14 +313,16 @@ async function requestRenewal(o: OAuthLogin): Promise<TokenResponse> {
 }
 
 /**
- * Renew the shared login if it expires within RENEW_MARGIN_MS. Returns true
+ * Renew an org's shared login if it expires within RENEW_MARGIN_MS. Returns true
  * when it wrote a new token. Never empties the file: on failure the stored
  * login is left as it was.
  */
 export async function renewDesignLoginIfDue(
+  org: string,
   now = Date.now(),
 ): Promise<boolean> {
-  const current = readLogin(DESIGN_LOGIN_FILE);
+  const file = designLoginFile(org);
+  const current = readLogin(file);
   if (!isUsableLogin(current)) return false;
   const o = current!.claudeAiOauth!;
   if (o.expiresAt! - now > RENEW_MARGIN_MS) return false;
@@ -274,14 +334,14 @@ export async function renewDesignLoginIfDue(
 
   // Compare-and-swap: if a container renewed while our request was in
   // flight, the file's refresh token changed and theirs is the one of record.
-  const latest = readLogin(DESIGN_LOGIN_FILE);
+  const latest = readLogin(file);
   if (!latest || latest.claudeAiOauth?.refreshToken !== o.refreshToken) {
     logger.info('Design login: renewed elsewhere mid-flight; keeping that one');
     return false;
   }
 
   const at = Date.now();
-  writeLoginAtomic({
+  writeLoginAtomic(file, {
     ...latest,
     claudeAiOauth: {
       ...latest.claudeAiOauth,
@@ -294,7 +354,7 @@ export async function renewDesignLoginIfDue(
     },
   });
   logger.info(
-    { expiresAt: new Date(at + data.expires_in * 1000).toISOString() },
+    { org, expiresAt: new Date(at + data.expires_in * 1000).toISOString() },
     'Design login: renewed',
   );
   return true;
@@ -302,27 +362,32 @@ export async function renewDesignLoginIfDue(
 
 let keeperRunning = false;
 
-async function keepDesignLogin(): Promise<void> {
-  if (keeperRunning || !hasDesignLogin()) return;
+async function keepDesignLogins(): Promise<void> {
+  if (keeperRunning) return;
   keeperRunning = true;
   try {
     adoptRenewedLogins();
-    await renewDesignLoginIfDue();
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    logger.warn(
-      { err: message },
-      /invalid_grant/.test(message)
-        ? 'Design login: refresh token rejected — run `npm run design-login` in the nanoclaw folder'
-        : 'Design login: renewal failed, will retry',
-    );
+    for (const org of loggedInOrgs()) {
+      try {
+        await renewDesignLoginIfDue(org);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        logger.warn(
+          { org, err: message },
+          /invalid_grant/.test(message)
+            ? 'Design login: refresh token rejected — run `npm run design-login -- <org>` in the nanoclaw folder'
+            : 'Design login: renewal failed, will retry',
+        );
+      }
+    }
   } finally {
     keeperRunning = false;
   }
 }
 
-/** Keep the shared design login fresh for as long as the host runs. */
+/** Keep the shared design logins fresh for as long as the host runs. */
 export function startDesignLoginKeeper(): void {
-  void keepDesignLogin();
-  setInterval(() => void keepDesignLogin(), KEEPER_INTERVAL_MS).unref();
+  migrateDesignLogin();
+  void keepDesignLogins();
+  setInterval(() => void keepDesignLogins(), KEEPER_INTERVAL_MS).unref();
 }

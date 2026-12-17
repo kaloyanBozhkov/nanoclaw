@@ -225,7 +225,7 @@ login *and* a Cloudflare bot challenge, so a browser hangs on a
 `403 Just a moment…` page. The tools are only there when the chat has
 `/tools design on`; if they're missing, ask the owner to send that. If design
 is on and the tools still fail to sign in, the design login expired: the owner
-runs `npm run design-login` in the nanoclaw folder.
+runs `npm run design-login -- <org>` (the chat's `/org`) in the nanoclaw folder.
 
 | Tool | Use |
 |---|---|

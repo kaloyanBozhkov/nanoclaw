@@ -6,11 +6,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'design-login-'));
 
-vi.mock('../src/config.js', () => ({ DATA_DIR: tmp }));
+vi.mock('../src/config.js', () => ({
+  DATA_DIR: tmp,
+  DEFAULT_ORG_NAME: 'default',
+}));
 
 const {
   DESIGN_LOGIN_DIR,
-  DESIGN_LOGIN_FILE,
+  designLoginDir,
+  designLoginFile,
+  migrateDesignLogin,
   RENEW_MARGIN_MS,
   adoptRenewedLogins,
   isBetterLogin,
@@ -36,9 +41,11 @@ function login(over: Record<string, unknown> = {}) {
 /** What Claude Code leaves behind after a failed renewal. */
 const emptied = login({ accessToken: '', refreshToken: '', expiresAt: 0 });
 
-function writeShared(value: unknown) {
-  fs.mkdirSync(DESIGN_LOGIN_DIR, { recursive: true });
-  fs.writeFileSync(DESIGN_LOGIN_FILE, JSON.stringify(value));
+const DESIGN_LOGIN_FILE = designLoginFile('default');
+
+function writeShared(value: unknown, org = 'default') {
+  fs.mkdirSync(designLoginDir(org), { recursive: true });
+  fs.writeFileSync(designLoginFile(org), JSON.stringify(value));
 }
 
 function readShared() {
@@ -98,7 +105,7 @@ describe('prepareDesignLogin', () => {
       JSON.stringify(emptied),
     );
 
-    const mount = prepareDesignLogin(dir, true);
+    const mount = prepareDesignLogin(dir, true, 'default');
 
     expect(mount).not.toBeNull();
     expect(readShared()).toEqual(shared);
@@ -120,7 +127,7 @@ describe('prepareDesignLogin', () => {
       JSON.stringify(renewed),
     );
 
-    prepareDesignLogin(dir, true);
+    prepareDesignLogin(dir, true, 'default');
 
     expect(readShared()).toEqual(renewed);
   });
@@ -154,7 +161,7 @@ describe('renewDesignLoginIfDue', () => {
     const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
 
-    expect(await renewDesignLoginIfDue()).toBe(false);
+    expect(await renewDesignLoginIfDue('default')).toBe(false);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -175,7 +182,7 @@ describe('renewDesignLoginIfDue', () => {
       ),
     );
 
-    expect(await renewDesignLoginIfDue()).toBe(true);
+    expect(await renewDesignLoginIfDue('default')).toBe(true);
     const o = readShared().claudeAiOauth;
     expect(o.accessToken).toBe('access-new');
     expect(o.refreshToken).toBe('refresh-new');
@@ -197,7 +204,9 @@ describe('renewDesignLoginIfDue', () => {
       ),
     );
 
-    await expect(renewDesignLoginIfDue()).rejects.toThrow(/invalid_grant/);
+    await expect(renewDesignLoginIfDue('default')).rejects.toThrow(
+      /invalid_grant/,
+    );
     expect(readShared()).toEqual(shared);
   });
 
@@ -218,7 +227,53 @@ describe('renewDesignLoginIfDue', () => {
       }),
     );
 
-    expect(await renewDesignLoginIfDue()).toBe(false);
+    expect(await renewDesignLoginIfDue('default')).toBe(false);
     expect(readShared()).toEqual(theirs);
+  });
+});
+
+describe('one login per org', () => {
+  const later = () => ({ expiresAt: Date.now() + 9 * HOUR });
+  const read = (org: string) =>
+    JSON.parse(fs.readFileSync(designLoginFile(org), 'utf-8'));
+
+  it('mounts the login of the chat’s org, never another one', () => {
+    writeShared(login(), 'default');
+    writeShared(login(), 'gaco');
+    const dir = groupDir('hivefam');
+
+    expect(prepareDesignLogin(dir, true, 'gaco')?.hostPath).toBe(
+      designLoginDir('gaco'),
+    );
+    expect(prepareDesignLogin(dir, true, 'eh_work')).toBeNull();
+    expect(fs.existsSync(path.join(dir, '.credentials.json'))).toBe(false);
+  });
+
+  it('adopts a renewal into the org it came from', () => {
+    const def = login({ organizationUuid: 'org-default' });
+    writeShared(def, 'default');
+    writeShared(login({ organizationUuid: 'org-gaco' }), 'gaco');
+    const renewed = login({ organizationUuid: 'org-gaco', ...later() });
+    fs.writeFileSync(
+      path.join(groupDir('hivefam'), '.credentials.json'),
+      JSON.stringify(renewed),
+    );
+
+    adoptRenewedLogins();
+
+    expect(read('gaco')).toEqual(renewed);
+    expect(read('default')).toEqual(def);
+  });
+
+  it('moves the old single login to the default org', () => {
+    fs.mkdirSync(DESIGN_LOGIN_DIR, { recursive: true });
+    const legacy = path.join(DESIGN_LOGIN_DIR, '.credentials.json');
+    const old = login();
+    fs.writeFileSync(legacy, JSON.stringify(old));
+
+    migrateDesignLogin();
+
+    expect(read('default')).toEqual(old);
+    expect(fs.existsSync(legacy)).toBe(false);
   });
 });

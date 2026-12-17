@@ -86,6 +86,7 @@ import {
   isMcpEnabled,
   RESUME_REACTION,
   mcpUnavailableReason,
+  designLoginMissing,
   TOGGLEABLE_MCP,
   withMcpSetting,
   formatResetToolsNote,
@@ -971,7 +972,7 @@ async function main(): Promise<void> {
 
   // The old Claude Design MCP probe (design-probe.ts) is gone with standalone
   // Claude Design; design chats now sign in themselves (design-login.ts), and
-  // the host keeps that shared login renewed so they never race to renew it.
+  // the host keeps each org's login renewed so they never race to renew it.
   startDesignLoginKeeper();
 
   // Graceful shutdown handlers
@@ -1381,7 +1382,7 @@ async function main(): Promise<void> {
       );
       return;
     }
-    const unavailable = enabled ? mcpUnavailableReason(info.id) : null;
+    const unavailable = enabled ? mcpUnavailableReason(info.id, group) : null;
     if (unavailable) {
       await channel.sendMessage(chatJid, `⚠️ ${unavailable}`);
       return;
@@ -1926,10 +1927,11 @@ async function main(): Promise<void> {
       { chatJid, org: org.name, authMode: org.authMode },
       'Anthropic identity switched via /switch',
     );
-    const designNote =
-      org.authMode === 'api-key'
-        ? ' Note: API-key identities cannot read Claude Design files.'
-        : '';
+    const noLogin =
+      isMcpEnabled(updated, 'design') && designLoginMissing(updated);
+    const designNote = noLogin
+      ? `\n\n⚠️ Design is off until this account is signed in. ${noLogin}`
+      : '';
     await channel.sendMessage(
       chatJid,
       `Switched to ${org.name} (${org.authMode === 'oauth' ? 'OAuth' : 'API key'}). ` +

@@ -218,6 +218,7 @@ function buildVolumeMounts(
   const designLoginMount = prepareDesignLogin(
     groupSessionsDir,
     isMcpEnabled(group, 'design'),
+    resolveGroupOrg(group.containerConfig?.org)?.name,
   );
   if (designLoginMount) mounts.push(designLoginMount);
 
